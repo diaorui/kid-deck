@@ -401,7 +401,7 @@ class AudioPlayerPlugin(Plugin):
                                 self.playing = False
                                 self._abort_event.set()
                                 break
-                            self._file_done_event.wait(timeout=0.5)
+                            self._file_done_event.wait(timeout=0.2)
                         ok = True
                     else:
                         camera = self.controller.camera
@@ -557,6 +557,7 @@ class AudioPlayerPlugin(Plugin):
 
     def resume(self):
         self.cmd_queue.put((Command.RESUME, None))
+        self._resume_event.set()
 
     def set_volume(self, volume: int):
         self.cmd_queue.put((Command.SET_VOLUME, volume))
