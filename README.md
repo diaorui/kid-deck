@@ -4,7 +4,7 @@ Plugin-based controller for kids' media. Audio stories, mixed video/podcast stre
 
 ## Features
 
-- **Audio Player** — Stream PCM audio to the camera via SSH. Plays story series (shuffled or selected). Volume control, auto-stop schedule.
+- **Audio Player** — Stream RSS podcasts to the camera via SSH (`camera` mode) or the browser (`device` mode). Loudness normalization (`ffmpeg`), volume control, skip/pause/stop, auto-start/auto-stop schedule.
 - **Alarm** — Schedule alarms that play audio at set times, with day-of-week selection. Android-style toggle switch UI.
 - **Stream** — Mixed YouTube video + RSS podcast playback on Chromecast. Smart playlist interleaves videos and audio by screen-time ratio, volume normalization with ffmpeg gain, cover art metadata, auto-advance, auto-stop at bedtime.
 
@@ -31,8 +31,14 @@ cp config.yaml.example config.yaml
 | `camera` | `host` | Thingino camera IP address |
 | `camera` | `password` | Camera SSH password |
 | `camera` | `user` | Camera SSH user (default: `root`) |
-| `audio_player` | `folder` | Path to story series directories |
-| `audio_player.schedule` | `stop_time` | Auto-stop time (24h format, e.g. `23:00`) |
+| `audio_player` | `output_mode` | `camera` (SSH PCM) or `device` (browser audio) |
+| `audio_player` | `volume` | Playback volume (`0`–`100`, default `60`) |
+| `audio_player` | `max_audio_minutes` | Drop podcast episodes longer than this (default `40`) |
+| `audio_player` | `playlist_horizon_hours` | Playlist duration budget (default `3.5`) |
+| `audio_player` | `max_age_days` | Delete cached episodes older than this (default `14`) |
+| `audio_player` | `feeds` | Feed name → `{url, enabled}` |
+| `audio_player.auto_start` | `enabled` / `time` | Daily auto-start toggle and 24h time (e.g. `08:00`) |
+| `audio_player.auto_stop` | `enabled` / `time` | Daily auto-stop toggle and 24h time (e.g. `23:00`) |
 | `stream` | `screen_minutes_per_hour` | Target screen time per hour (1–60, default `12`) |
 | `stream` | `max_video_minutes` | Drop videos longer than this (default `30`) |
 | `stream` | `max_audio_minutes` | Drop podcasts longer than this (default `30`) |
@@ -44,30 +50,13 @@ cp config.yaml.example config.yaml
 
 ## Usage
 
+1. Start the controller:
 ```bash
 python controller.py config.yaml
 ```
-
-Open `http://<device-ip>:8080` on a phone browser on the same WiFi.
-
-### Story Directory Structure
-
-The audio player expects story series organized as:
-
-```
-stories/
-  series_a/
-    audio/
-      001_story.wav
-      002_story.wav
-      ...
-    index.md
-  series_b/
-    audio/
-      ...
-```
-
-Each series is a subdirectory with an `audio/` folder containing `.wav` or `.mp3` files.
+2. Open `http://<device-ip>:8080` in a phone browser on the same WiFi.
+3. Open the **Player** or **Stream** tab, expand **Podcasts**, paste an RSS feed URL, and tap **+ Add**.
+4. Tap **▶** to start playback.
 
 ## Plugin Architecture
 
@@ -78,7 +67,7 @@ Each plugin is a self-contained `.py` file in `plugins/` that exports a `Plugin`
 - `register_routes()` — Registers FastAPI routes under `/api/<plugin_name>/`
 
 Built-in plugins:
-- `audio_player.py` (order 0) — Audio streaming and series playback
+- `audio_player.py` (order 0) — Podcast RSS playback (`camera` / `device` output)
 - `alarm.py` (order 1) — Scheduled alarms with volume control
 - `stream.py` (order 4) — Mixed YouTube + podcast Chromecast streaming
 
