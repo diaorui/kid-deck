@@ -1,25 +1,26 @@
-import random
+import subprocess
 import threading
 import time
-from datetime import datetime, time as dtime
+from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
-from queue import Queue, Empty
+from queue import Empty, Queue
 
-from camera_client import convert_to_pcm
 from plugins import Plugin
+from podcast_feeds import (
+    PodcastStore,
+    parse_time,
+    save_plugin_config,
+    validate_feed,
+)
 
 
 class Command(Enum):
     PAUSE = auto()
     RESUME = auto()
     SET_VOLUME = auto()
+    SKIP = auto()
     STOP = auto()
-
-
-def parse_time(time_str: str) -> dtime:
-    parts = time_str.strip().split(":")
-    return dtime(int(parts[0]), int(parts[1]))
 
 
 class AudioPlayerPlugin(Plugin):
@@ -31,51 +32,74 @@ class AudioPlayerPlugin(Plugin):
     def __init__(self, controller, config: dict):
         super().__init__(controller, config)
 
-        self.stories_root = Path(config["folder"])
-        self.rate = config.get("playback_rate", 16000)
-        self.volume = config.get("volume", 60)
-        self.bytes_per_second = self.rate * 2
+        self.rate: int = int(config.get("playback_rate", 16000))
+        self.volume: int = max(0, min(100, int(config.get("volume", 60))))
+        self.output_mode: str = (
+            "device" if config.get("output_mode", "camera") == "device" else "camera"
+        )
+
+        self.max_audio_minutes: int = int(config.get("max_audio_minutes", 40))
+        self.playlist_horizon_hours: float = float(
+            config.get("playlist_horizon_hours", 3.5)
+        )
+        self.podcast_keep_per_feed: int = int(config.get("podcast_keep_per_feed", 10))
+        self.feed_interval: int = int(config.get("feed_interval", 60))
+        self.max_items_per_feed: int = int(config.get("max_items_per_feed", 5))
+        self.max_age_days: int = int(config.get("max_age_days", 14))
 
         sched = config.get("schedule") or {}
         auto_stop = config.get("auto_stop") or {}
         self.auto_stop_enabled: bool = bool(auto_stop.get("enabled", True))
         self.stop_time = parse_time(
-            auto_stop.get("time") or sched.get("stop_time", "21:00")
+            auto_stop.get("time") or sched.get("stop_time", "23:00")
         )
-
-        self.cache_dir = Path(__file__).resolve().parent.parent / "cache"
-        self.cache_dir.mkdir(exist_ok=True)
-
-        self.cmd_queue: Queue = Queue()
-        self._abort_event = threading.Event()
-        self._resume_event = threading.Event()
-        self._resume_event.set()
-        self._thread: threading.Thread | None = None
-        self._file_done_event = threading.Event()
-
-        self.output_mode: str = (
-            "device" if config.get("output_mode", "camera") == "device" else "camera"
-        )
-
-        self.current_series = ""
-        self.current_file = ""
-        self.current_index = 0
-        self.total_in_series = 0
-        self.paused = False
-        self.playing = False
-        self.streaming = False
-
-        self.audio_files_by_series: dict[str, list[Path]] = {}
-        self.relative_file_map: dict[str, Path] = {}
-        self.pcm_cache: dict[Path, bytes] = {}
-        self.series_order: list[str] = []
-        self.selected_series = config.get("selected_series", "")
 
         auto_start = config.get("auto_start") or {}
         self.auto_start_enabled: bool = bool(auto_start.get("enabled", False))
         self.auto_start_time: str = str(auto_start.get("time", "08:00"))
         self._auto_triggered_today = False
+
+        raw_feeds = config.get("feeds") or {}
+        self.feeds: dict[str, dict] = {
+            name: {"url": info["url"], "enabled": bool(info.get("enabled", True))}
+            for name, info in raw_feeds.items()
+            if isinstance(info, dict) and info.get("url")
+        }
+
+        base_cache = Path(__file__).resolve().parent.parent / "cache"
+        self._cache_dir = base_cache / "player_media" / "a"
+        self._meta_dir = base_cache / "meta" / "player_pc"
+        self._podcast_store = PodcastStore(self._cache_dir, self._meta_dir, self.log)
+        pc_count = self._podcast_store.load_meta_cache()
+        if pc_count:
+            self.log.info("restored player meta cache: %d feeds", pc_count)
+
+        self.cmd_queue: Queue = Queue()
+        self._lock = threading.Lock()
+        self._abort_event = threading.Event()
+        self._resume_event = threading.Event()
+        self._resume_event.set()
+        self._file_done_event = threading.Event()
+        self._feed_stop_event = threading.Event()
+
+        self._thread: threading.Thread | None = None
+        self._pc_feed_thread: threading.Thread | None = None
+        self._sha_backfill_thread: threading.Thread | None = None
         self._scheduler_thread: threading.Thread | None = None
+        self._pc_refresh_count = 0
+
+        self.playlist: list[dict] = []
+        self.current_index: int = -1
+        self.current_item_id: str = ""
+        self.paused: bool = False
+        self.playing: bool = False
+        self.streaming: bool = False
+        self._skip_requested: bool = False
+        self._stop_requested: bool = False
+        self._play_start: float = 0.0
+        self._paused_at: float = 0.0
+        self._paused_accum: float = 0.0
+        self._media_duration_local: int = 0
 
     def _past_stop_time(self) -> bool:
         if not self.auto_stop_enabled:
@@ -90,99 +114,86 @@ class AudioPlayerPlugin(Plugin):
         return now >= self.stop_time
 
     def _save_config(self):
-        path = Path(__file__).resolve().parent.parent / "config.yaml"
+        with self._lock:
+            data = {
+                "playback_rate": self.rate,
+                "volume": self.volume,
+                "output_mode": self.output_mode,
+                "max_audio_minutes": self.max_audio_minutes,
+                "playlist_horizon_hours": self.playlist_horizon_hours,
+                "podcast_keep_per_feed": self.podcast_keep_per_feed,
+                "feed_interval": self.feed_interval,
+                "max_items_per_feed": self.max_items_per_feed,
+                "max_age_days": self.max_age_days,
+                "schedule": {
+                    "stop_time": self.stop_time.strftime("%H:%M"),
+                },
+                "auto_stop": {
+                    "enabled": self.auto_stop_enabled,
+                    "time": self.stop_time.strftime("%H:%M"),
+                },
+                "auto_start": {
+                    "enabled": self.auto_start_enabled,
+                    "time": self.auto_start_time,
+                },
+                "feeds": {
+                    name: {"url": info["url"], "enabled": info.get("enabled", True)}
+                    for name, info in self.feeds.items()
+                },
+            }
+        save_plugin_config("audio_player", data, logger=self.log)
+
+    def _build_preview_playlist(self) -> list[dict]:
+        with self._lock:
+            feeds = {k: dict(v) for k, v in self.feeds.items()}
+            max_min = self.max_audio_minutes
+            horizon = self.playlist_horizon_hours
+        return self._podcast_store.build_audio_pool(feeds, max_min, horizon)
+
+    def _replan_locked(self) -> bool:
+        feeds = {k: dict(v) for k, v in self.feeds.items()}
+        planned = self._podcast_store.build_audio_pool(
+            feeds, self.max_audio_minutes, self.playlist_horizon_hours
+        )
+        self.playlist = planned
+        self.current_index = 0 if planned else -1
+        self.log.info("player replan → %d items", len(planned))
+        return bool(planned)
+
+    def _refresh_single_feed(self, feed_name: str, feed_url: str) -> None:
+        with self._lock:
+            keep = self.podcast_keep_per_feed
+            max_min = self.max_audio_minutes
+            max_age = self.max_age_days
+            max_items = self.max_items_per_feed
         try:
-            import yaml
-            with open(path) as f:
-                cfg = yaml.safe_load(f) or {}
-            if "plugins" not in cfg:
-                cfg["plugins"] = {}
-            if "audio_player" not in cfg["plugins"]:
-                cfg["plugins"]["audio_player"] = {}
-            cfg["plugins"]["audio_player"]["selected_series"] = self.selected_series
-            cfg["plugins"]["audio_player"]["output_mode"] = self.output_mode
-            cfg["plugins"]["audio_player"]["auto_stop"] = {
-                "enabled": self.auto_stop_enabled,
-                "time": self.stop_time.strftime("%H:%M"),
-            }
-            cfg["plugins"]["audio_player"]["auto_start"] = {
-                "enabled": self.auto_start_enabled,
-                "time": self.auto_start_time,
-            }
-            with open(path, "w") as f:
-                yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+            self._podcast_store.refresh_feed(
+                feed_name, feed_url, keep, max_min, max_age, max_items
+            )
         except Exception as e:
-            self.log.error("failed to save config: %s", e)
+            self.log.warning("podcast feed: failed %s: %s", feed_name, e)
 
-    def scan_files(self):
-        patterns = ["*.mp3", "*.MP3", "*.wav", "*.WAV"]
-        self.audio_files_by_series = {}
-
-        if not self.stories_root.exists():
-            raise RuntimeError(f"Stories folder not found: {self.stories_root}")
-
-        detected = []
-        for item in sorted(self.stories_root.iterdir()):
-            if item.is_dir() and not item.name.startswith(".") and item.name != "cache":
-                if (item / "audio").is_dir() or (item / "index.md").exists():
-                    detected.append(item.name)
-        series = self.config.get("series") or detected
-        if not series:
-            raise RuntimeError(f"No story series found in {self.stories_root}")
-
-        for series_name in series:
-            series_dir = self.stories_root / series_name / "audio"
-            if not series_dir.is_dir():
-                continue
-            files = []
-            for p in patterns:
-                files.extend(sorted(series_dir.glob(p), key=lambda f: f.name))
-            if files:
-                self.audio_files_by_series[series_name] = files
-
-        self.relative_file_map = {}
-        for fp in self.audio_files_by_series.values():
-            for f in fp:
-                self.relative_file_map[str(f.relative_to(self.stories_root))] = f
-
-        if not self.audio_files_by_series:
-            raise RuntimeError(f"No mp3/wav files found under {self.stories_root}")
-
-        self.series_order = list(self.audio_files_by_series.keys())
-        parts = ", ".join(f"{k}={len(v)}" for k, v in self.audio_files_by_series.items())
-        total = sum(len(v) for v in self.audio_files_by_series.values())
-        self.log.info("found files — %s, total=%d", parts, total)
-
-    def build_cache(self):
-        self.log.info("building PCM cache...")
-        self.pcm_cache = {}
-        for series_name, files in self.audio_files_by_series.items():
-            for fp in files:
-                cache_path = self._get_cache_path(fp)
-                if cache_path.exists() and fp.stat().st_mtime <= cache_path.stat().st_mtime:
-                    pcm = cache_path.read_bytes()
-                    if pcm:
-                        self.pcm_cache[fp] = pcm
-                        continue
-                try:
-                    pcm = convert_to_pcm(str(fp), self.rate)
-                except (RuntimeError, FileNotFoundError) as e:
-                    self.log.warning("SKIP %s: %s", fp.name, e)
+    def _pc_feed_loop(self):
+        first_pass = True
+        while not self._feed_stop_event.is_set():
+            with self._lock:
+                feed_list = list(self.feeds.items())
+                interval = self.feed_interval
+            for feed_name, info in feed_list:
+                if self._feed_stop_event.is_set():
+                    return
+                if not info.get("enabled", True):
                     continue
-                cache_path.write_bytes(pcm)
-                self.pcm_cache[fp] = pcm
+                self._refresh_single_feed(feed_name, info["url"])
+                delay = 0.5 if first_pass else interval
+                self._feed_stop_event.wait(delay)
+            self._pc_refresh_count += 1
+            if self._pc_refresh_count % 5 == 0:
+                self._podcast_store.cleanup_cache(self.max_age_days)
+            first_pass = False
 
-        if not self.pcm_cache:
-            raise RuntimeError("No audio files could be converted")
-
-        total_dur = sum(len(p) for p in self.pcm_cache.values()) / self.bytes_per_second
-        self.log.info("%d files cached, %.1fs total", len(self.pcm_cache), total_dur)
-
-    def _get_cache_path(self, file_path: Path) -> Path:
-        rel = file_path.relative_to(self.stories_root)
-        cache_dir = self.cache_dir / rel.parent
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        return cache_dir / f"{file_path.stem}.pcm"
+    def _backfill_sha_loop(self):
+        self._podcast_store.backfill_fingerprints(self._feed_stop_event)
 
     def _process_commands(self):
         while True:
@@ -192,24 +203,46 @@ class AudioPlayerPlugin(Plugin):
                 return
 
             if cmd == Command.PAUSE:
-                self.paused = True
-                self._resume_event.clear()
-                self._emit_state()
+                if not self.paused:
+                    self.paused = True
+                    self._paused_at = time.time()
+                    self._resume_event.clear()
+                    self._emit_state()
 
             elif cmd == Command.RESUME:
                 if self.paused:
+                    if self._paused_at > 0:
+                        self._paused_accum += max(0.0, time.time() - self._paused_at)
+                        self._paused_at = 0.0
                     self.paused = False
                     self._resume_event.set()
                     self._emit_state()
 
             elif cmd == Command.SET_VOLUME:
-                self.volume = max(0, min(100, arg))
+                self.volume = max(0, min(100, int(arg)))
                 self._emit_state()
 
-            elif cmd == Command.STOP:
+            elif cmd == Command.SKIP:
+                self._skip_requested = True
+                if self.paused:
+                    self.paused = False
+                    self._paused_at = 0.0
                 self._abort_event.set()
+                self._file_done_event.set()
                 self._resume_event.set()
+
+            elif cmd == Command.STOP:
+                self._stop_requested = True
                 self.playing = False
+                self.paused = False
+                self._abort_event.set()
+                self._file_done_event.set()
+                self._resume_event.set()
+
+    def _camera_tick(self):
+        self._process_commands()
+        if self.paused and self.playing:
+            self._wait_while_paused()
 
     def _emit_state(self):
         if self.controller:
@@ -225,20 +258,48 @@ class AudioPlayerPlugin(Plugin):
         else:
             state = "idle"
 
+        if state == "idle":
+            playlist = self._build_preview_playlist()
+            curr_idx = -1
+            current = None
+            elapsed = 0.0
+            media_dur = 0
+        else:
+            with self._lock:
+                playlist = [dict(x) for x in self.playlist]
+                curr_idx = self.current_index
+                current = dict(playlist[curr_idx]) if 0 <= curr_idx < len(playlist) else None
+                media_dur = self._media_duration_local
+                if self._play_start > 0:
+                    ref = self._paused_at if self.paused and self._paused_at > 0 else time.time()
+                    elapsed = max(0.0, ref - self._play_start - self._paused_accum)
+                else:
+                    elapsed = 0.0
+
+        with self._lock:
+            feeds_snapshot = {
+                name: {
+                    "url": info.get("url", ""),
+                    "enabled": info.get("enabled", True),
+                }
+                for name, info in self.feeds.items()
+            }
+
         return {
             "state": state,
+            "status": state,
             "playing": self.playing,
             "paused": self.paused,
             "streaming": self.streaming,
-            "current_series": self.current_series,
-            "current_file": self.current_file,
-            "current_index": self.current_index,
-            "total_in_series": self.total_in_series,
+            "playlist": playlist,
+            "current_index": curr_idx,
+            "current": current,
+            "queue_count": len(playlist),
+            "media_position": elapsed,
+            "media_duration": media_dur,
             "volume": self.volume,
             "output_mode": self.output_mode,
-            "series_list": list(self.audio_files_by_series.keys()),
-            "series_file_counts": {k: len(v) for k, v in self.audio_files_by_series.items()},
-            "selected_series": self.selected_series,
+            "feeds": feeds_snapshot,
             "past_stop_time": self._past_stop_time(),
             "stop_time": self.stop_time.strftime("%H:%M"),
             "auto_stop": {
@@ -249,114 +310,155 @@ class AudioPlayerPlugin(Plugin):
                 "enabled": self.auto_start_enabled,
                 "time": self.auto_start_time,
             },
-            "current_series_files": [
-                f.stem for f in self.audio_files_by_series.get(self.current_series, [])
-            ] if self.current_series else [],
+            "params": {
+                "max_audio_minutes": self.max_audio_minutes,
+                "playlist_horizon_hours": self.playlist_horizon_hours,
+                "max_age_days": self.max_age_days,
+            },
         }
 
     def _wait_while_paused(self):
-        while self.playing and self.paused:
+        while self.playing and self.paused and not self._stop_requested:
             self._process_commands()
-            if not self.paused:
+            if not self.paused or not self.playing:
                 break
             self._resume_event.wait(timeout=0.5)
-
-    def _process_commands_loop(self, interval: float = 1.0, count: int = 1):
-        for _ in range(count):
-            if not self.playing:
-                return False
-            self._process_commands()
-            if self.paused:
-                self._wait_while_paused()
-            time.sleep(interval)
-        return self.playing
 
     def _play_loop(self):
         try:
             self.playing = True
-            loop_num = 0
+            self._stop_requested = False
+            consecutive_failures = 0
 
-            while self.playing:
+            while self.playing and not self._stop_requested:
                 self._process_commands()
                 if self.paused:
                     self._wait_while_paused()
-
-                if not self.playing:
+                if not self.playing or self._stop_requested:
+                    break
+                if self._past_stop_time():
+                    self.log.info("past stop time, stopping")
+                    self.playing = False
                     break
 
-                if self.selected_series:
-                    series_list = [self.selected_series]
-                else:
-                    series_list = list(self.series_order)
-                    random.shuffle(series_list)
-
-                self.log.info("Loop %d starting: %s", loop_num + 1, series_list)
-
-                for series_name in series_list:
-                    if not self.playing:
-                        break
-                    if not self._process_commands_loop(0, 0):
-                        break
-
-                    files = self.audio_files_by_series[series_name]
-                    start_idx = 0
-
-                    for idx in range(start_idx, len(files)):
-                        if not self.playing:
-                            break
-                        if not self._process_commands_loop(0, 0):
-                            break
-
-                        fp = files[idx]
-                        if fp not in self.pcm_cache:
-                            continue
-                        pcm = self.pcm_cache[fp]
-
-                        if self._past_stop_time():
+                with self._lock:
+                    if self.current_index < 0 or self.current_index >= len(self.playlist):
+                        if not self._replan_locked():
+                            self.log.warning("player playlist empty, stopping")
                             self.playing = False
                             break
+                    item = dict(self.playlist[self.current_index])
 
-                        self.current_series = series_name
-                        self.current_file = str(fp.relative_to(self.stories_root))
-                        self.current_index = idx + 1
-                        self.total_in_series = len(files)
-                        self._emit_state()
+                ck = item.get("_cache_key", "")
+                path = self._podcast_store.cache_path(ck)
+                if not path.exists():
+                    self.log.warning("missing cached audio for %s, skipping", item.get("title"))
+                    consecutive_failures += 1
+                    with self._lock:
+                        self.current_index += 1
+                    if consecutive_failures >= max(1, len(self.playlist)):
+                        self.playing = False
+                        break
+                    continue
 
-                        dur = len(pcm) / self.bytes_per_second
-                        self.log.info("(%s, %.1fs)", self.current_file, dur)
+                self._abort_event.clear()
+                self._file_done_event.clear()
+                self._skip_requested = False
 
-                        self._abort_event.clear()
-                        self.streaming = True
-                        self._emit_state()
-                        if self.output_mode == "device":
-                            # Browser plays WAV via /audio endpoint; advance on file_done
-                            self._file_done_event.clear()
-                            while (
-                                not self._file_done_event.is_set()
-                                and not self._abort_event.is_set()
-                            ):
-                                self._process_commands()
-                                time.sleep(0.5)
-                        else:
-                            camera = self.controller.camera
-                            camera.play_pcm(pcm, self.rate, self.volume,
-                                            abort_event=self._abort_event,
-                                            tick_callback=self._process_commands)
-                        self.streaming = False
+                with self._lock:
+                    self.current_item_id = item.get("id", "")
+                    self._play_start = time.time()
+                    self._paused_at = 0.0
+                    self._paused_accum = 0.0
+                    self._media_duration_local = int(item.get("duration") or 0)
+                self.streaming = True
+                self._emit_state()
 
-                        if self._abort_event.is_set():
+                gain_db = float(item.get("gain_db") or 0.0)
+                self.log.info(
+                    "playing [%d/%d] %s (%s, dur=%ds, gain=%.1fdB)",
+                    self.current_index + 1,
+                    len(self.playlist),
+                    item.get("title"),
+                    self.output_mode,
+                    self._media_duration_local,
+                    gain_db,
+                )
+
+                ok = False
+                try:
+                    if self.output_mode == "device":
+                        while (
+                            self.playing
+                            and not self._stop_requested
+                            and not self._file_done_event.is_set()
+                            and not self._abort_event.is_set()
+                        ):
                             self._process_commands()
-                            break
+                            if self.paused:
+                                self._wait_while_paused()
+                            if self._past_stop_time():
+                                self.playing = False
+                                self._abort_event.set()
+                                break
+                            self._file_done_event.wait(timeout=0.5)
+                        ok = True
+                    else:
+                        camera = self.controller.camera
+                        ok = camera.play_pcm_file(
+                            str(path),
+                            rate=self.rate,
+                            volume=self.volume,
+                            gain_db=gain_db,
+                            abort_event=self._abort_event,
+                            tick_callback=self._camera_tick,
+                            volume_getter=lambda: self.volume,
+                        )
+                        if not ok and not self._skip_requested and not self._stop_requested:
+                            ok = False
+                        else:
+                            ok = True
+                except Exception as e:
+                    self.log.warning("playback error for %s: %s", item.get("title"), e)
+                    ok = False
+                finally:
+                    self.streaming = False
 
-                        time.sleep(0.15)
+                self._process_commands()
+                if not self.playing or self._stop_requested:
+                    break
 
-                loop_num += 1
+                if ok:
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= max(3, len(self.playlist)):
+                        self.log.error("too many consecutive playback errors, stopping")
+                        self.playing = False
+                        break
+                    time.sleep(1.5)
+
+                with self._lock:
+                    self.current_index += 1
+                    self.current_item_id = ""
+                self._skip_requested = False
+                time.sleep(0.15)
         except Exception:
             self.log.exception("play loop crashed")
         finally:
             self.playing = False
             self.paused = False
             self.streaming = False
+            self._skip_requested = False
+            self._stop_requested = False
+            with self._lock:
+                self.current_index = -1
+                self.current_item_id = ""
+                self.playlist = []
+                self._play_start = 0.0
+                self._paused_at = 0.0
+                self._paused_accum = 0.0
+                self._media_duration_local = 0
             self._emit_state()
 
     def _scheduler_loop(self):
@@ -372,29 +474,42 @@ class AudioPlayerPlugin(Plugin):
                 and now.strftime("%H:%M") == self.auto_start_time
             ):
                 self._auto_triggered_today = True
-                if not self.playing:
+                if not self.playing and not self._past_stop_time():
                     self.log.info("auto-start at %s", self.auto_start_time)
                     self.start_playback()
             time.sleep(30)
 
     def start(self):
         super().start()
+        self._feed_stop_event.clear()
+        self._podcast_store.cleanup_stale_parts()
+        self._pc_feed_thread = threading.Thread(target=self._pc_feed_loop, daemon=True)
+        self._pc_feed_thread.start()
+        self._sha_backfill_thread = threading.Thread(
+            target=self._backfill_sha_loop, daemon=True
+        )
+        self._sha_backfill_thread.start()
         self._scheduler_thread = threading.Thread(
             target=self._scheduler_loop, daemon=True
         )
         self._scheduler_thread.start()
-        self.log.info("ready (idle)")
+        self.log.info("ready (podcast feeds)")
 
     def stop(self):
-        self._abort_event.set()
-        self._resume_event.set()
-        self.playing = False
+        self._feed_stop_event.set()
+        self.stop_playback()
         if self._thread:
             self._thread.join(timeout=5)
+        if self._pc_feed_thread:
+            self._pc_feed_thread.join(timeout=5)
+        if self._sha_backfill_thread:
+            self._sha_backfill_thread.join(timeout=5)
         super().stop()
         self.log.info("stopped")
 
-    def start_playback(self):
+    def start_playback(self) -> str | None:
+        if self._past_stop_time():
+            return "past stop time"
         if self._thread and self._thread.is_alive():
             self.stop_playback()
             self._thread.join(timeout=3)
@@ -404,24 +519,38 @@ class AudioPlayerPlugin(Plugin):
                 self.cmd_queue.get_nowait()
             except Empty:
                 break
+        with self._lock:
+            if not self._replan_locked():
+                return "playlist empty, waiting for podcasts to download"
         self._abort_event.clear()
         self._resume_event.set()
         self._file_done_event.clear()
-        self.current_series = ""
-        self.current_file = ""
-        self.current_index = 0
-        self.total_in_series = 0
+        self._skip_requested = False
+        self._stop_requested = False
         self.paused = False
         self.streaming = False
         self._thread = threading.Thread(target=self._play_loop, daemon=True)
         self._thread.start()
+        self._podcast_store.cleanup_cache(self.max_age_days)
+        return None
 
     def stop_playback(self):
-        self._abort_event.set()
-        self._resume_event.set()
+        self._stop_requested = True
         self.playing = False
         self.streaming = False
+        self._abort_event.set()
+        self._file_done_event.set()
+        self._resume_event.set()
         self.cmd_queue.put((Command.STOP, None))
+
+    def skip_track(self) -> str | None:
+        if not self.playing:
+            return "not playing"
+        if self._past_stop_time():
+            self.stop_playback()
+            return None
+        self.cmd_queue.put((Command.SKIP, None))
+        return None
 
     def pause(self):
         self.cmd_queue.put((Command.PAUSE, None))
@@ -441,7 +570,9 @@ class AudioPlayerPlugin(Plugin):
 
         @self.router.post("/play")
         async def play_route():
-            self.start_playback()
+            err = self.start_playback()
+            if err:
+                return {"ok": False, "error": err}
             return {"ok": True}
 
         @self.router.post("/stop")
@@ -449,19 +580,28 @@ class AudioPlayerPlugin(Plugin):
             self.stop_playback()
             return {"ok": True}
 
+        @self.router.post("/skip")
+        async def skip_route():
+            err = self.skip_track()
+            if err:
+                return {"ok": False, "error": err}
+            return {"ok": True}
+
+        @self.router.post("/pause")
+        async def pause_route():
+            if not self.playing:
+                return {"ok": False, "error": "not playing"}
+            if self.paused:
+                self.resume()
+            else:
+                self.pause()
+            return {"ok": True}
+
         @self.router.post("/volume")
         async def volume_route(request: Request):
             data = await request.json()
             self.set_volume(data.get("volume", self.volume))
-            return {"ok": True}
-
-        @self.router.post("/select_series")
-        async def select_series_route(request: Request):
-            data = await request.json()
-            series = data.get("series", "")
-            if not series or series in self.audio_files_by_series:
-                self.selected_series = series
-                self._save_config()
+            self._save_config()
             return {"ok": True}
 
         @self.router.post("/stop_time")
@@ -470,6 +610,9 @@ class AudioPlayerPlugin(Plugin):
             time_str = data.get("time", "")
             if time_str:
                 self.stop_time = parse_time(time_str)
+                self._save_config()
+                if self._past_stop_time() and self.playing:
+                    self.stop_playback()
             return {"ok": True}
 
         @self.router.post("/output_mode")
@@ -485,32 +628,69 @@ class AudioPlayerPlugin(Plugin):
             self.log.info("output_mode → %s", mode)
             return {"ok": True, "mode": self.output_mode}
 
-        @self.router.get("/audio")
-        async def serve_audio(file: str = ""):
-            import struct
-            from fastapi import HTTPException
-            from fastapi.responses import StreamingResponse
+        @self.router.get("/cached_media/{key}")
+        async def serve_cached_media(key: str):
+            from fastapi.responses import FileResponse, Response
 
-            fp = self.relative_file_map.get(file)
-            if fp is None or fp not in self.pcm_cache:
-                raise HTTPException(status_code=404, detail="file not found")
-            pcm = self.pcm_cache[fp]
+            if not key or "/" in key or "\\" in key or ".." in key:
+                return Response(status_code=404)
+            path = self._podcast_store.cache_path(key)
+            if not path.exists():
+                return Response(status_code=404)
+            return FileResponse(str(path), media_type="audio/mpeg")
 
-            def _wav_chunks():
-                hdr = struct.pack(
-                    "<4sI4s4sIHHIIHH4sI",
-                    b"RIFF", 36 + len(pcm), b"WAVE",
-                    b"fmt ", 16, 1, 1, self.rate, self.rate * 2, 2, 16,
-                    b"data", len(pcm),
-                )
-                yield hdr
-                for i in range(0, len(pcm), 32768):
-                    yield pcm[i:i + 32768]
+        @self.router.get("/audio_proxy")
+        async def audio_proxy(key: str, gain_db: float = 0.0):
+            from fastapi.responses import Response, StreamingResponse
 
-            return StreamingResponse(_wav_chunks(), media_type="audio/wav")
+            if not key or "/" in key or "\\" in key or ".." in key:
+                return Response(status_code=404)
+            path = self._podcast_store.cache_path(key)
+            if not path.exists():
+                return Response(status_code=404)
+
+            gain_db = max(-15.0, min(15.0, float(gain_db)))
+            proc = subprocess.Popen(
+                [
+                    "ffmpeg",
+                    "-fflags", "+nobuffer",
+                    "-i", str(path),
+                    "-af", f"volume={gain_db}dB",
+                    "-f", "mp3", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+            def _proxy():
+                try:
+                    while True:
+                        chunk = proc.stdout.read(4096)
+                        if not chunk:
+                            break
+                        yield chunk
+                finally:
+                    try:
+                        if proc.stdout:
+                            proc.stdout.close()
+                    except Exception:
+                        pass
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+
+            return StreamingResponse(_proxy(), media_type="audio/mpeg")
 
         @self.router.post("/file_done")
-        async def file_done():
+        async def file_done(request: Request):
+            item_id = ""
+            try:
+                data = await request.json()
+                item_id = data.get("item_id", "")
+            except Exception:
+                pass
+            if item_id and self.current_item_id and item_id != self.current_item_id:
+                return {"ok": True, "ignored": True}
             self._file_done_event.set()
             return {"ok": True}
 
@@ -553,21 +733,97 @@ class AudioPlayerPlugin(Plugin):
             if "time" in data and data["time"]:
                 self.stop_time = parse_time(str(data["time"]))
             self._save_config()
+            if self._past_stop_time() and self.playing:
+                self.stop_playback()
             return {
                 "ok": True,
                 "enabled": self.auto_stop_enabled,
                 "time": self.stop_time.strftime("%H:%M"),
             }
 
+        @self.router.post("/settings")
+        async def settings_route(request: Request):
+            data = await request.json()
+            with self._lock:
+                if "max_audio_minutes" in data:
+                    self.max_audio_minutes = max(1, min(180, int(data["max_audio_minutes"])))
+                if "playlist_horizon_hours" in data:
+                    self.playlist_horizon_hours = max(0.5, min(24.0, float(data["playlist_horizon_hours"])))
+                if "max_age_days" in data:
+                    self.max_age_days = max(1, min(90, int(data["max_age_days"])))
+            self._save_config()
+            return {
+                "ok": True,
+                "params": {
+                    "max_audio_minutes": self.max_audio_minutes,
+                    "playlist_horizon_hours": self.playlist_horizon_hours,
+                    "max_age_days": self.max_age_days,
+                },
+            }
+
+        @self.router.post("/toggle_feed")
+        async def toggle_feed(request: Request):
+            data = await request.json()
+            feed_name = data.get("feed_name", "")
+            enabled = bool(data.get("enabled", True))
+            refresh_url = ""
+            with self._lock:
+                if feed_name in self.feeds:
+                    self.feeds[feed_name]["enabled"] = enabled
+                    if enabled and not self._podcast_store.pc_cache.get(feed_name):
+                        refresh_url = self.feeds[feed_name].get("url", "")
+            self._save_config()
+            if refresh_url:
+                threading.Thread(
+                    target=self._refresh_single_feed,
+                    args=(feed_name, refresh_url),
+                    daemon=True,
+                ).start()
+            return {"ok": True}
+
+        @self.router.post("/add_feed")
+        async def add_feed(request: Request):
+            import asyncio
+
+            data = await request.json()
+            url = (data.get("url") or "").strip()
+            if not url:
+                return {"ok": False, "error": "Enter a feed URL"}
+            with self._lock:
+                for name, info in self.feeds.items():
+                    if info.get("url") == url:
+                        return {"ok": False, "error": f'Feed already exists: "{name}"'}
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, validate_feed, url)
+            if not result.get("ok"):
+                return {"ok": False, "error": result.get("error", "Invalid feed")}
+            feed_title = result["title"]
+            with self._lock:
+                if feed_title in self.feeds:
+                    return {
+                        "ok": False,
+                        "error": f'Feed "{feed_title}" already exists',
+                    }
+                self.feeds[feed_title] = {"url": url, "enabled": True}
+            self._podcast_store.init_feed(feed_title)
+            self._save_config()
+            threading.Thread(
+                target=self._refresh_single_feed,
+                args=(feed_title, url),
+                daemon=True,
+            ).start()
+            return {"ok": True, "feed_name": feed_title}
+
         app.include_router(self.router)
 
     def ui_section(self) -> str:
         return """
         <div class="plugin-section" id="plugin-audio_player">
-          <div class="yt-status-line" style="display:flex; justify-content:space-between; align-items:center">
-            <span id="ap-status-line">Idle</span>
-            <span class="camera-status" id="ap-camera-status">&#x25CF; Connected</span>
+          <div class="yt-status-line" style="display:flex; justify-content:space-between; align-items:center; gap:8px">
+            <span id="ap-status" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1">Idle</span>
+            <span class="camera-status" id="ap-camera-status" style="flex-shrink:0">&#x25CF; Connected</span>
           </div>
+          <div id="ap-errmsg" style="display:none; padding:8px 12px; background:#2a1515; border:1px solid #ff4444; border-radius:8px; font-size:13px; color:#ff8888; margin-bottom:12px"></div>
 
           <div class="volume-row">
             <span class="vol-label">Volume</span>
@@ -606,225 +862,461 @@ class AudioPlayerPlugin(Plugin):
             </label>
           </div>
 
-          <div class="auto-stop-row">
-            <span class="auto-stop-label">Camera</span>
-            <button class="restart-btn" onclick="apRestartCamera()"
-              style="margin:0; padding:6px 14px; font-size:13px">&#x21BB; Restart Camera</button>
-          </div>
-
-          <details class="collapsible">
-            <summary>Series</summary>
-            <div class="series-pills" id="ap-series-pills"></div>
+          <details class="collapsible" id="ap-settings-section">
+            <summary>Settings</summary>
+            <div style="display:flex;flex-direction:column;gap:10px;padding:4px 0 8px">
+              <div class="auto-stop-row" style="margin:0">
+                <span class="auto-stop-label">Max audio (min)</span>
+                <input type="number" id="ap-param-max-audio" min="1" max="180" step="1"
+                  style="width:72px;background:var(--card-hover);border:1px solid #333;border-radius:8px;color:var(--accent);font-size:18px;font-weight:500;padding:6px 8px;text-align:right"
+                  onchange="apSaveSettings()">
+              </div>
+              <div class="auto-stop-row" style="margin:0">
+                <span class="auto-stop-label">Horizon (hours)</span>
+                <input type="number" id="ap-param-horizon" min="0.5" max="24" step="0.5"
+                  style="width:72px;background:var(--card-hover);border:1px solid #333;border-radius:8px;color:var(--accent);font-size:18px;font-weight:500;padding:6px 8px;text-align:right"
+                  onchange="apSaveSettings()">
+              </div>
+              <div class="auto-stop-row" style="margin:0">
+                <span class="auto-stop-label">Max age (days)</span>
+                <input type="number" id="ap-param-max-age" min="1" max="90" step="1"
+                  style="width:72px;background:var(--card-hover);border:1px solid #333;border-radius:8px;color:var(--accent);font-size:18px;font-weight:500;padding:6px 8px;text-align:right"
+                  onchange="apSaveSettings()">
+              </div>
+              <div class="auto-stop-row" style="margin:0">
+                <span class="auto-stop-label">Camera</span>
+                <button class="restart-btn" onclick="apRestartCamera()"
+                  style="margin:0; padding:6px 14px; font-size:13px">&#x21BB; Restart Camera</button>
+              </div>
+            </div>
           </details>
 
-          <div class="transport">
-            <button class="transport-btn transport-play" onclick="apToggle()" id="ap-play-btn">&#x25B6;</button>
+          <details class="collapsible" id="ap-feeds-section">
+            <summary>Podcasts</summary>
+            <div class="series-pills" id="ap-feed-pills"></div>
+            <div class="yt-add-channel-row">
+              <input type="text" id="ap-add-feed-input" placeholder="https://example.com/feed.xml" maxlength="500" onkeydown="if(event.key==='Enter')apAddFeed()">
+              <button onclick="apAddFeed()">+ Add</button>
+            </div>
+          </details>
+
+          <div class="transport" id="ap-controls" style="gap:12px">
+            <button class="transport-btn transport-play" onclick="apPlay()" id="ap-play-btn">&#x25B6;</button>
+            <button class="transport-btn" onclick="apPauseToggle()" id="ap-pause-btn" style="display:none">&#x23F8;</button>
+            <button class="transport-btn transport-play stop-btn" onclick="apStop()" id="ap-stop-btn" style="display:none">&#x23F9;</button>
+            <button class="transport-btn" onclick="apSkip()" id="ap-skip-btn" style="display:none">&#x23ED;</button>
           </div>
 
-          <div class="track-section" id="ap-track-section">
-            <div id="ap-track-list" class="track-list"></div>
-            <div class="np-progress" id="ap-progress" style="margin-top:8px">
-              <div class="progress-track-bg">
-                <div class="progress-track-fill" id="ap-progress-fill" style="width:0%"></div>
-              </div>
-              <span class="progress-text" id="ap-progress-text">0 / 0</span>
+          <div class="series-picker" id="ap-queue-section" style="display:none">
+            <div class="series-label" style="display:flex; justify-content:space-between; align-items:center">
+              <span>Playlist</span>
+              <span id="ap-queue-count" style="font-size:12px; color:var(--text-dim)">0</span>
             </div>
+            <div id="ap-queue-list" style="max-height:360px; overflow-y:auto; margin-top:8px"></div>
           </div>
         </div>
         """
 
     def ui_js(self) -> str:
-        return (
-            "let apState = {};\n"
-            "function apEsc(s) { return (''+s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;'); }\n"
-            "var apTrackFp = '', apTrackPrevIdx = -1;\n"
-            "async function apFetch(url, body) {\n"
-            "  try {\n"
-            "    const opts = { method: 'POST' };\n"
-            "    if (body) { opts.body = JSON.stringify(body); opts.headers = { 'Content-Type': 'application/json' }; }\n"
-            "    await fetch(url, opts);\n"
-            "  } catch(e) { console.error(e); }\n"
-            "}\n"
-            "function apToggle() {\n"
-            "  apFetch('/api/audio_player/' + (apState.state === 'idle' ? 'play' : 'stop'));\n"
-            "}\n"
-            "async function apSetVolume(val) {\n"
-            "  document.getElementById('ap-volume-display').textContent = val;\n"
-            "  await apFetch('/api/audio_player/volume', { volume: parseInt(val) });\n"
-            "}\n"
-            "function apSelectSeries(name) { apFetch('/api/audio_player/select_series', { series: name }); }\n"
-"function apEditAutoStop() {\n"
-"  var input = document.getElementById('ap-auto-stop-input');\n"
-"  if (input.showPicker) input.showPicker(); else input.click();\n"
-"}\n"
-"async function apSaveAutoStop() {\n"
-"  var val = document.getElementById('ap-auto-stop-input').value;\n"
-"  if (val) {\n"
-"    document.getElementById('ap-auto-stop-display').textContent = val;\n"
-"    await apFetch('/api/audio_player/auto_stop', { time: val });\n"
-"  }\n"
-"}\n"
-"async function apSetAutoStopToggle() {\n"
-"  var on = document.getElementById('ap-auto-stop-toggle').checked;\n"
-"  await apFetch('/api/audio_player/auto_stop', { enabled: on });\n"
-"}\n"
-"async function apRestartCamera() {\n"
-"  if (!confirm('Reboot the camera? Audio will stop, camera offline ~1-2 min.')) return;\n"
-"  await apFetch('/api/audio_player/restart_camera');\n"
-"}\n"
-"function apEditAutoStart() {\n"
-"  var input = document.getElementById('ap-auto-start-input');\n"
-"  if (input.showPicker) input.showPicker(); else input.click();\n"
-"}\n"
-"async function apSaveAutoStart() {\n"
-"  var val = document.getElementById('ap-auto-start-input').value;\n"
-"  if (val) {\n"
-"    document.getElementById('ap-auto-start-display').textContent = val;\n"
-"    await apFetch('/api/audio_player/auto_start', { time: val });\n"
-"  }\n"
-"}\n"
-"async function apSetAutoStartToggle() {\n"
-"  var on = document.getElementById('ap-auto-start-toggle').checked;\n"
-"  await apFetch('/api/audio_player/auto_start', { enabled: on });\n"
-"}\n"
-"var apAudioEl = document.getElementById('ap-audio');\n"
-"var apAudioLoadedFile = '';\n"
-"var apAudioDirty = true;\n"
-"var apAudioWasPaused = false;\n"
-"function apSetOutputMode(mode) {\n"
-"  apFetch('/api/audio_player/output_mode', { mode: mode });\n"
-"  var pills = document.querySelectorAll('#ap-output-mode .series-pill');\n"
-"  pills.forEach(function(p) { p.classList.toggle('active', p.getAttribute('data-mode') === mode); });\n"
-"}\n"
-"if (apAudioEl) {\n"
-"  apAudioEl.addEventListener('ended', function() {\n"
-"    apAudioDirty = true;\n"
-"    apFetch('/api/audio_player/file_done');\n"
-"  });\n"
-"  apAudioEl.addEventListener('error', function() {\n"
-"    apAudioDirty = true;\n"
-"    apFetch('/api/audio_player/file_done');\n"
-"  });\n"
-"}\n"
-            "async function apPoll() {\n"
-            "  try {\n"
-            "    const r = await fetch('/api/audio_player/status');\n"
-            "    const s = await r.json();\n"
-            "    apState = s;\n"
-            "    var statusEl = document.getElementById('ap-status-line');\n"
-            "    if (s.state === 'idle') {\n"
-            "      statusEl.textContent = 'Idle';\n"
-            "    } else {\n"
-            "      var label = ({playing:'Playing', paused:'Paused', preparing:'Preparing...'})[s.state] || s.state;\n"
-            "      statusEl.textContent = label + ': ' + (s.current_series || '?') + ' \\u00B7 ' + (s.current_index || 0) + '/' + (s.total_in_series || 0);\n"
-            "    }\n"
-            "    var aso = s.auto_stop || {};\n"
-            "    document.getElementById('ap-auto-stop-display').textContent = aso.time || '--:--';\n"
-            "    document.getElementById('ap-auto-stop-input').value = aso.time || '--:--';\n"
-            "    document.getElementById('ap-auto-stop-toggle').checked = aso.enabled !== false;\n"
-            "    var as = s.auto_start || {};\n"
-            "    document.getElementById('ap-auto-start-display').textContent = as.time || '--:--';\n"
-            "    document.getElementById('ap-auto-start-input').value = as.time || '--:--';\n"
-            "    document.getElementById('ap-auto-start-toggle').checked = !!as.enabled;\n"
-            "    var playBtn = document.getElementById('ap-play-btn');\n"
-            "    if (s.state === 'idle') {\n"
-            "      playBtn.innerHTML = '\\u25B6';\n"
-            "      playBtn.className = 'transport-btn transport-play';\n"
-            "    } else {\n"
-            "      playBtn.innerHTML = '\\u23F9';\n"
-            "      playBtn.className = 'transport-btn transport-play stop-btn';\n"
-            "    }\n"
-            "    document.getElementById('ap-volume-slider').value = s.volume;\n"
-            "    document.getElementById('ap-volume-display').textContent = s.volume;\n"
-            "    var om = s.output_mode || 'camera';\n"
-            "    var omPills = document.querySelectorAll('#ap-output-mode .series-pill');\n"
-            "    omPills.forEach(function(p) {\n"
-            "      p.classList.toggle('active', p.getAttribute('data-mode') === om);\n"
-            "      p.disabled = s.state !== 'idle';\n"
-            "    });\n"
-            "    if (apAudioEl) {\n"
-            "      if (om === 'device') {\n"
-            "        apAudioEl.volume = (s.volume || 0) / 100;\n"
-            "        if (s.state === 'idle') {\n"
-            "          apAudioEl.pause();\n"
-            "          apAudioEl.removeAttribute('src');\n"
-            "          apAudioLoadedFile = '';\n"
-            "          apAudioDirty = true;\n"
-            "          apAudioWasPaused = false;\n"
-            "        } else if (s.paused) {\n"
-            "          apAudioEl.pause();\n"
-            "          apAudioWasPaused = true;\n"
-            "        } else if (s.current_file && (apAudioDirty || apAudioLoadedFile !== s.current_file || apAudioWasPaused)) {\n"
-            "          apAudioWasPaused = false;\n"
-            "          apAudioLoadedFile = s.current_file;\n"
-            "          apAudioDirty = false;\n"
-            "          apAudioEl.src = '/api/audio_player/audio?file=' + encodeURIComponent(s.current_file);\n"
-            "          apAudioEl.play().catch(function(){});\n"
-            "        }\n"
-            "      } else {\n"
-            "        apAudioEl.pause();\n"
-            "      }\n"
-            "    }\n"
-            "    var pills = document.getElementById('ap-series-pills');\n"
-            "    if (s.series_list) {\n"
-            "      var isPlaying = s.state !== 'idle';\n"
-            "      pills.innerHTML = s.series_list.map(function(n) {\n"
-            "        var active = isPlaying ? (n === s.current_series) : (n === s.selected_series);\n"
-            "        var attrs = ' class=\"series-pill' + (active ? ' active' : '') + '\"';\n"
-            "        if (isPlaying) attrs += ' disabled';\n"
-            "        return '<button' + attrs + ' onclick=\"apSelectSeries(\\'' + n + '\\')\">' + n + '</button>';\n"
-            "      }).join('');\n"
-            "    }\n"
-            "    var trackSection = document.getElementById('ap-track-section');\n"
-            "    var trackList = document.getElementById('ap-track-list');\n"
-            "    if (s.current_series_files && s.current_series_files.length > 0 && (s.state === 'playing' || s.state === 'paused')) {\n"
-            "      trackSection.style.display = '';\n"
-            "      var currentIdx = Math.max(0, (s.current_index || 1) - 1);\n"
-            "      var fp = s.current_series_files.join(',') + '|' + (s.state === 'playing' ? '1' : '0');\n"
-            "      if (fp !== apTrackFp || currentIdx !== apTrackPrevIdx) {\n"
-            "        if (fp === apTrackFp) {\n"
-            "          var oldRow = apTrackPrevIdx >= 0 && apTrackPrevIdx < trackList.children.length ? trackList.children[apTrackPrevIdx] : null;\n"
-            "          if (oldRow) {\n"
-            "            oldRow.className = 'track-item upcoming';\n"
-            "            oldRow.querySelector('.track-indicator').innerHTML = '\\u25B6';\n"
-            "            var oldTitleEl = oldRow.querySelector('.track-title');\n"
-            "            if (oldTitleEl && apTrackPrevIdx >= 0 && s.current_series_files[apTrackPrevIdx]) oldTitleEl.innerHTML = apEsc(s.current_series_files[apTrackPrevIdx]);\n"
-            "          }\n"
-            "          var newRow = currentIdx >= 0 && currentIdx < trackList.children.length ? trackList.children[currentIdx] : null;\n"
-            "          if (newRow) {\n"
-            "            newRow.className = 'track-item current';\n"
-            "            newRow.querySelector('.track-indicator').innerHTML = '\\u25B6';\n"
-            "            var newTitleEl = newRow.querySelector('.track-title');\n"
-            "            if (newTitleEl && currentIdx >= 0 && s.current_series_files[currentIdx]) {\n"
-            "              var ft = s.current_series_files[currentIdx], ef = apEsc(ft);\n"
-              "              newTitleEl.textContent = ft;\n"
-            "            }\n"
-            "          }\n"
-            "        } else {\n"
-            "          apTrackFp = fp;\n"
-            "          trackList.innerHTML = s.current_series_files.map(function(f, i) {\n"
-            "            var isCurrent = (i === currentIdx);\n"
-            "            var cls = isCurrent ? 'track-item current' : 'track-item upcoming';\n"
-            "            var indicator = '\\u25B6';\n"
-            "            var escaped = apEsc(f);\n"
-              "            var titleHtml = escaped;\n"
-            "            return '<div class=\"' + cls + '\"><span class=\"track-indicator\">' + indicator + '</span><span class=\"track-title\">' + titleHtml + '</span></div>';\n"
-            "          }).join('');\n"
-            "        }\n"
-            "        apTrackPrevIdx = currentIdx;\n"
-            "      }\n"
-            "      if (s.total_in_series > 0) {\n"
-            "        document.getElementById('ap-progress').style.display = '';\n"
-            "        var pct = Math.round((s.current_index / s.total_in_series) * 100);\n"
-            "        document.getElementById('ap-progress-fill').style.width = Math.min(pct, 100) + '%';\n"
-            "        document.getElementById('ap-progress-text').textContent = s.current_index + ' / ' + s.total_in_series;\n"
-            "      }\n"
-            "    } else {\n"
-            "      trackSection.style.display = 'none';\n"
-            "      apTrackFp = ''; apTrackPrevIdx = -1;\n"
-            "    }\n"
-            "  } catch(e) { console.error('Audio player poll failed', e); }\n"
-            "}\n"
-            "setInterval(apPoll, 1500);\n"
-            "apPoll();\n"
-        )
+        return """
+        let apState = {};
+
+        function apShowError(msg) {
+          const el = document.getElementById('ap-errmsg');
+          el.textContent = msg;
+          el.style.display = '';
+          setTimeout(function(){ el.style.display = 'none'; }, 10000);
+        }
+        function apHideError() {
+          document.getElementById('ap-errmsg').style.display = 'none';
+        }
+        async function apFetch(url, body) {
+          try {
+            const opts = { method: 'POST' };
+            if (body) { opts.body = JSON.stringify(body); opts.headers = { 'Content-Type': 'application/json' }; }
+            const ctrl = new AbortController();
+            var t = setTimeout(function() { ctrl.abort(); }, 60000);
+            opts.signal = ctrl.signal;
+            const r = await fetch(url, opts);
+            clearTimeout(t);
+            return await r.json();
+          } catch(e) { console.error(e); return null; }
+        }
+        function apEsc(s) { return (''+s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+        function apFormatDate(ts) {
+          if (!ts) return '';
+          var d = new Date(ts * 1000);
+          var m = d.getMonth() + 1, day = d.getDate();
+          return (m < 10 ? '0' : '') + m + '/' + (day < 10 ? '0' : '') + day;
+        }
+        function apFmtDur(sec) {
+          sec = Math.floor(sec || 0);
+          var m = Math.floor(sec / 60), s = sec % 60;
+          return m + ':' + (s < 10 ? '0' : '') + s;
+        }
+        function apApplyScroll(row, text) {
+          if (!row) return;
+          var el = row.querySelector('.yt-qi-title');
+          if (!el) return;
+          requestAnimationFrame(function() {
+            var titleEl = row.querySelector('.yt-qi-title');
+            if (!titleEl) return;
+            if (titleEl.querySelector('.scroll-wrap')) return;
+            if (titleEl.scrollWidth <= titleEl.clientWidth) return;
+            var e2 = apEsc(text);
+            titleEl.innerHTML = '<span class="scroll-wrap" style="--dur:' + Math.max(6, text.length / 6) + 's"><span>' + e2 + '&nbsp;&nbsp;&nbsp;</span><span aria-hidden="true">' + e2 + '&nbsp;&nbsp;&nbsp;</span></span>';
+          });
+        }
+
+        async function apPlay() {
+          apHideError();
+          const r = await apFetch('/api/audio_player/play');
+          if (!r || !r.ok) apShowError(r ? r.error : 'Play failed');
+        }
+        async function apStop() {
+          await apFetch('/api/audio_player/stop');
+        }
+        async function apPauseToggle() {
+          const r = await apFetch('/api/audio_player/pause');
+          if (r && !r.ok && r.error) apShowError(r.error);
+        }
+        async function apSkip() {
+          const r = await apFetch('/api/audio_player/skip');
+          if (r && !r.ok && r.error) apShowError(r.error);
+        }
+        async function apSetVolume(val) {
+          document.getElementById('ap-volume-display').textContent = val;
+          await apFetch('/api/audio_player/volume', { volume: parseInt(val, 10) });
+        }
+        async function apSetOutputMode(mode) {
+          const r = await apFetch('/api/audio_player/output_mode', { mode: mode });
+          if (r && !r.ok && r.error) { apShowError(r.error); return; }
+          var pills = document.querySelectorAll('#ap-output-mode .series-pill');
+          pills.forEach(function(p) { p.classList.toggle('active', p.getAttribute('data-mode') === mode); });
+        }
+        function apEditAutoStop() {
+          var input = document.getElementById('ap-auto-stop-input');
+          if (input.showPicker) input.showPicker(); else input.click();
+        }
+        async function apSaveAutoStop() {
+          var val = document.getElementById('ap-auto-stop-input').value;
+          if (val) {
+            document.getElementById('ap-auto-stop-display').textContent = val;
+            await apFetch('/api/audio_player/auto_stop', { time: val });
+          }
+        }
+        async function apSetAutoStopToggle() {
+          var on = document.getElementById('ap-auto-stop-toggle').checked;
+          await apFetch('/api/audio_player/auto_stop', { enabled: on });
+        }
+        function apEditAutoStart() {
+          var input = document.getElementById('ap-auto-start-input');
+          if (input.showPicker) input.showPicker(); else input.click();
+        }
+        async function apSaveAutoStart() {
+          var val = document.getElementById('ap-auto-start-input').value;
+          if (val) {
+            document.getElementById('ap-auto-start-display').textContent = val;
+            await apFetch('/api/audio_player/auto_start', { time: val });
+          }
+        }
+        async function apSetAutoStartToggle() {
+          var on = document.getElementById('ap-auto-start-toggle').checked;
+          await apFetch('/api/audio_player/auto_start', { enabled: on });
+        }
+        async function apRestartCamera() {
+          if (!confirm('Reboot the camera? Audio will stop, camera offline ~1-2 min.')) return;
+          await apFetch('/api/audio_player/restart_camera');
+        }
+
+        var apParamsFp = '';
+        function apFillParams(s) {
+          var p = s.params;
+          if (!p) return;
+          var fp = [p.max_audio_minutes, p.playlist_horizon_hours, p.max_age_days].join('|');
+          if (fp === apParamsFp) return;
+          var ae = document.activeElement;
+          if (ae && ae.id && ae.id.indexOf('ap-param-') === 0) return;
+          apParamsFp = fp;
+          document.getElementById('ap-param-max-audio').value = p.max_audio_minutes;
+          document.getElementById('ap-param-horizon').value = p.playlist_horizon_hours;
+          document.getElementById('ap-param-max-age').value = p.max_age_days;
+        }
+        async function apSaveSettings() {
+          apHideError();
+          var body = {
+            max_audio_minutes: parseInt(document.getElementById('ap-param-max-audio').value, 10),
+            playlist_horizon_hours: parseFloat(document.getElementById('ap-param-horizon').value),
+            max_age_days: parseInt(document.getElementById('ap-param-max-age').value, 10)
+          };
+          if (isNaN(body.max_audio_minutes) || isNaN(body.playlist_horizon_hours) || isNaN(body.max_age_days)) {
+            apShowError('Invalid settings');
+            return;
+          }
+          const r = await apFetch('/api/audio_player/settings', body);
+          if (!r || !r.ok) {
+            apShowError(r ? (r.error || 'Settings failed') : 'Settings failed');
+            return;
+          }
+          apParamsFp = '';
+          apFillParams(r);
+        }
+        async function apToggleFeed(feedName, enabled) {
+          await apFetch('/api/audio_player/toggle_feed', { feed_name: feedName, enabled: enabled });
+        }
+        async function apAddFeed() {
+          const input = document.getElementById('ap-add-feed-input');
+          const url = (input.value || '').trim();
+          if (!url) return;
+          const r = await apFetch('/api/audio_player/add_feed', { url: url });
+          if (r && r.ok) input.value = '';
+          else apShowError(r ? r.error : 'Failed to add feed');
+        }
+
+        var apAudioEl = document.getElementById('ap-audio');
+        var apAudioLoadedId = '';
+        var apAudioLoadedUrl = '';
+        var apAudioWasPaused = false;
+        if (apAudioEl) {
+          apAudioEl.addEventListener('ended', function() {
+            var finishedId = apAudioLoadedId;
+            apAudioLoadedId = '';
+            apAudioLoadedUrl = '';
+            apFetch('/api/audio_player/file_done', { item_id: finishedId });
+          });
+          apAudioEl.addEventListener('error', function() {
+            var failedId = apAudioLoadedId;
+            if (!failedId) return;
+            apAudioLoadedId = '';
+            apAudioLoadedUrl = '';
+            apFetch('/api/audio_player/file_done', { item_id: failedId });
+          });
+        }
+
+        var apQueueFingerprint = '';
+        var apPrevIndex = -1;
+        function apRenderQueue(s) {
+          const container = document.getElementById('ap-queue-list');
+          const section = document.getElementById('ap-queue-section');
+          const idx = s.current_index;
+          const isEmpty = !s.playlist || !s.playlist.length;
+          if (isEmpty) {
+            apQueueFingerprint = '';
+            apPrevIndex = -1;
+            section.style.display = 'none';
+            return;
+          }
+          section.style.display = '';
+          var fp = JSON.stringify(s.playlist.map(function(v) { return v.id; }));
+          var sameData = fp === apQueueFingerprint;
+          var sameIdx = idx === apPrevIndex;
+          var active = (s.state === 'playing' || s.state === 'paused' || s.state === 'preparing');
+          if (sameData && sameIdx) {
+            var cr = idx >= 0 && idx < container.children.length ? container.children[idx] : null;
+            if (cr && s.playlist[idx]) {
+              cr.className = 'yt-queue-item' + (active ? ' playing' : '') + ' current';
+              apApplyScroll(cr, s.playlist[idx].title || '');
+            }
+          } else if (sameData) {
+            var oldIdx = apPrevIndex;
+            apPrevIndex = idx;
+            var oldRow = oldIdx >= 0 && oldIdx < container.children.length ? container.children[oldIdx] : null;
+            if (oldRow) {
+              oldRow.className = 'yt-queue-item';
+              var oldTitleEl = oldRow.querySelector('.yt-qi-title');
+              if (oldTitleEl && s.playlist[oldIdx]) oldTitleEl.textContent = s.playlist[oldIdx].title || '';
+            }
+            var newRow = idx >= 0 && idx < container.children.length ? container.children[idx] : null;
+            if (newRow) {
+              newRow.className = 'yt-queue-item' + (active ? ' playing' : '') + ' current';
+              var titleEl = newRow.querySelector('.yt-qi-title');
+              if (titleEl && s.playlist[idx]) titleEl.textContent = s.playlist[idx].title || '';
+              apApplyScroll(newRow, s.playlist[idx].title || '');
+              newRow.scrollIntoView({ block: 'nearest' });
+            }
+          } else {
+            apQueueFingerprint = fp;
+            apPrevIndex = idx;
+            let html = '';
+            for (let i = 0; i < s.playlist.length; i++) {
+              const v = s.playlist[i];
+              const isCurrent = i === idx;
+              const playing = isCurrent && active;
+              const cls = 'yt-queue-item' + (playing ? ' playing' : '') + (isCurrent ? ' current' : '');
+              const dur = v.duration ? apFmtDur(v.duration) : '';
+              const title = v.title || '', escaped2 = apEsc(title);
+              html += '<div class="' + cls + '">' +
+                '<span class="yt-qi-indicator">A</span>' +
+                '<span class="yt-qi-date">' + (v.published ? apFormatDate(v.published) : '') + '</span>' +
+                '<span class="yt-qi-handle">' + apEsc(v.source || '').substring(0, 14) + '</span>' +
+                '<span class="yt-qi-title">' + escaped2 + '</span>' +
+                '<span class="yt-qi-dur">' + dur + '</span>' +
+                '</div>';
+            }
+            container.innerHTML = html;
+            if (idx >= 0 && idx < s.playlist.length) {
+              var el = container.children[idx];
+              if (el) {
+                el.scrollIntoView({ block: 'nearest' });
+                apApplyScroll(el, s.playlist[idx].title || '');
+              }
+            }
+          }
+          var oldBars = container.querySelectorAll('.yt-queue-item:not(.playing) .qi-progress');
+          oldBars.forEach(function(el){ el.remove(); });
+          var pos = s.media_position || 0;
+          var dur = s.media_duration || 0;
+          if (s.output_mode === 'device' && apAudioEl && apAudioEl.duration > 0) {
+            pos = apAudioEl.currentTime || 0;
+            dur = apAudioEl.duration || dur;
+          }
+          if (active && dur > 0 && idx >= 0) {
+            var row = container.querySelector('.yt-queue-item.playing') || container.children[idx];
+            if (row) {
+              var pct = Math.min(100, Math.max(0, pos / dur * 100));
+              var fill = row.querySelector('.qi-progress-fill');
+              if (fill) {
+                fill.style.width = pct + '%';
+              } else {
+                var bar = document.createElement('div');
+                bar.className = 'qi-progress';
+                bar.innerHTML = '<div class="qi-progress-fill" style="width:' + pct + '%"></div>';
+                row.appendChild(bar);
+              }
+            }
+          }
+          var totalSec = 0;
+          (s.playlist || []).forEach(function(v){ totalSec += (v.duration || 0); });
+          document.getElementById('ap-queue-count').textContent =
+            (s.playlist || []).length + ' · ' + apFmtDur(totalSec);
+        }
+
+        function apRenderFeeds(s) {
+          const container = document.getElementById('ap-feed-pills');
+          if (!s.feeds) return;
+          const names = Object.keys(s.feeds);
+          container.innerHTML = names.map(function(n) {
+            const checked = s.feeds[n].enabled;
+            return '<label class="yt-ch-label' + (checked ? ' active' : '') + '" ' +
+              'onclick="apToggleFeed(decodeURIComponent(\\'' + encodeURIComponent(n) + '\\'), ' + (!checked) + ')">' +
+              apEsc(n).substring(0, 18) + '</label>';
+          }).join('');
+        }
+
+        document.getElementById('ap-queue-list').addEventListener('click', function(e) {
+          var row = e.target.closest('.yt-queue-item');
+          if (!row) return;
+          var idx = Array.prototype.indexOf.call(row.parentNode.children, row);
+          if (row.classList.contains('current')) return;
+          var isSelected = row.classList.toggle('selected');
+          if (isSelected) {
+            for (var i = 0; i < row.parentNode.children.length; i++) {
+              var child = row.parentNode.children[i];
+              if (child !== row && child.classList.contains('selected')) {
+                child.classList.remove('selected');
+                if (apState.playlist && apState.playlist[i]) {
+                  var pt = child.querySelector('.yt-qi-title');
+                  if (pt) pt.textContent = apState.playlist[i].title || '';
+                }
+              }
+            }
+            if (apState.playlist && apState.playlist[idx])
+              apApplyScroll(row, apState.playlist[idx].title || '');
+          } else {
+            if (apState.playlist && apState.playlist[idx]) {
+              var titleEl = row.querySelector('.yt-qi-title');
+              if (titleEl) titleEl.textContent = apState.playlist[idx].title || '';
+            }
+          }
+        });
+
+        async function apPoll() {
+          try {
+            const r = await fetch('/api/audio_player/status');
+            const s = await r.json();
+            apState = s;
+
+            var statusEl = document.getElementById('ap-status');
+            if (s.state === 'idle') {
+              statusEl.textContent = 'Idle';
+            } else if (s.state === 'paused' && s.current) {
+              statusEl.textContent = '⏸ ' + (s.current.title || '');
+            } else if (s.current) {
+              statusEl.textContent = '🎧 ' + (s.current.title || '');
+            } else {
+              statusEl.textContent = 'Preparing\u2026';
+            }
+            if (s.past_stop_time) {
+              statusEl.textContent += ' · past stop time';
+            }
+
+            var aso = s.auto_stop || {};
+            document.getElementById('ap-auto-stop-display').textContent = aso.time || '--:--';
+            document.getElementById('ap-auto-stop-input').value = aso.time || '';
+            document.getElementById('ap-auto-stop-toggle').checked = aso.enabled !== false;
+            var as = s.auto_start || {};
+            document.getElementById('ap-auto-start-display').textContent = as.time || '--:--';
+            document.getElementById('ap-auto-start-input').value = as.time || '';
+            document.getElementById('ap-auto-start-toggle').checked = !!as.enabled;
+
+            document.getElementById('ap-volume-slider').value = s.volume;
+            document.getElementById('ap-volume-display').textContent = s.volume;
+
+            var om = s.output_mode || 'camera';
+            document.querySelectorAll('#ap-output-mode .series-pill').forEach(function(p) {
+              p.classList.toggle('active', p.getAttribute('data-mode') === om);
+              p.disabled = s.state !== 'idle';
+            });
+
+            if (apAudioEl) {
+              if (om === 'device') {
+                apAudioEl.volume = (s.volume || 0) / 100;
+                if (s.state === 'idle') {
+                  apAudioEl.pause();
+                  apAudioEl.removeAttribute('src');
+                  apAudioLoadedId = '';
+                  apAudioLoadedUrl = '';
+                  apAudioWasPaused = false;
+                } else if (s.paused) {
+                  apAudioEl.pause();
+                  apAudioWasPaused = true;
+                } else if (s.current && s.current._cache_key) {
+                  var ck = s.current._cache_key;
+                  var g = s.current.gain_db || 0;
+                  var srcUrl = Math.abs(g) > 1.5
+                    ? ('/api/audio_player/audio_proxy?key=' + encodeURIComponent(ck) + '&gain_db=' + encodeURIComponent(g))
+                    : ('/api/audio_player/cached_media/' + encodeURIComponent(ck));
+                  if (apAudioLoadedId !== s.current.id || apAudioLoadedUrl !== srcUrl) {
+                    apAudioWasPaused = false;
+                    apAudioLoadedId = s.current.id;
+                    apAudioLoadedUrl = srcUrl;
+                    apAudioEl.src = srcUrl;
+                    apAudioEl.play().catch(function(){});
+                  } else if (apAudioWasPaused) {
+                    apAudioWasPaused = false;
+                    apAudioEl.play().catch(function(){});
+                  }
+                }
+              } else {
+                if (!apAudioEl.paused) apAudioEl.pause();
+                apAudioLoadedId = '';
+                apAudioLoadedUrl = '';
+                apAudioWasPaused = false;
+              }
+            }
+
+            var active = (s.state !== 'idle');
+            document.getElementById('ap-play-btn').style.display = active ? 'none' : '';
+            document.getElementById('ap-pause-btn').style.display = active ? '' : 'none';
+            document.getElementById('ap-pause-btn').innerHTML = s.paused ? '&#x25B6;' : '&#x23F8;';
+            document.getElementById('ap-stop-btn').style.display = active ? '' : 'none';
+            document.getElementById('ap-skip-btn').style.display = active ? '' : 'none';
+
+            apFillParams(s);
+            apRenderQueue(s);
+            apRenderFeeds(s);
+          } catch(e) { console.error('Audio player poll failed', e); }
+        }
+        setInterval(apPoll, 1500);
+        apPoll();
+        """

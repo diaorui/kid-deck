@@ -64,25 +64,33 @@ class CameraClient:
             self._client = client
             return client
 
-    def play_pcm(self, pcm_data: bytes, rate: int = 16000, volume: int = 60,
-                  abort_event=None, tick_callback=None) -> bool:
-        """Stream PCM audio to camera. Returns False if aborted early."""
+    def _stream_pcm_chunks(
+        self,
+        chunks,
+        rate: int = 16000,
+        volume: int = 60,
+        abort_event=None,
+        tick_callback=None,
+        volume_getter=None,
+    ) -> bool:
+        """Stream 1-second PCM chunks to camera. Returns False if aborted early."""
         client = self._ensure_conn()
         accumulated = 0.0
         playback_start = 0.0
-        buf = pcm_data
-        bytes_per_second = rate * 2
 
-        while len(buf) >= bytes_per_second:
+        for chunk in chunks:
+            if not chunk:
+                continue
             if abort_event and abort_event.is_set():
                 return False
             if tick_callback:
+                t0 = time.time()
                 tick_callback()
+                paused_for = time.time() - t0
+                if paused_for > 0.2 and playback_start > 0:
+                    playback_start += paused_for
             if abort_event and abort_event.is_set():
                 return False
-
-            chunk = buf[:bytes_per_second]
-            buf = buf[bytes_per_second:]
 
             if playback_start > 0:
                 elapsed = time.time() - playback_start
@@ -90,8 +98,9 @@ class CameraClient:
                 if remaining > 1.0:
                     time.sleep(remaining - 1.0)
 
+            cur_vol = volume_getter() if volume_getter else volume
             stdin, stdout, stderr = client.exec_command(
-                f"play -s -A -f pcm -r {rate} -v {volume} -")
+                f"play -s -A -f pcm -r {rate} -v {cur_vol} -")
             stdin.write(chunk)
             stdin.flush()
             stdin.close()
@@ -99,30 +108,89 @@ class CameraClient:
 
             if playback_start == 0:
                 playback_start = time.time()
-            accumulated += 1.0
-
-        if buf:
-            if abort_event and abort_event.is_set():
-                return False
-            if tick_callback:
-                tick_callback()
-            if abort_event and abort_event.is_set():
-                return False
-
-            if playback_start > 0:
-                elapsed = time.time() - playback_start
-                remaining = accumulated - elapsed
-                if remaining > 1.0:
-                    time.sleep(remaining - 1.0)
-
-            stdin, stdout, stderr = client.exec_command(
-                f"play -s -A -f pcm -r {rate} -v {volume} -")
-            stdin.write(buf)
-            stdin.flush()
-            stdin.close()
-            stdout.channel.recv_exit_status()
+            accumulated += len(chunk) / (rate * 2)
 
         return True
+
+    def play_pcm(self, pcm_data: bytes, rate: int = 16000, volume: int = 60,
+                 abort_event=None, tick_callback=None, volume_getter=None) -> bool:
+        """Stream in-memory PCM audio to camera. Returns False if aborted early."""
+        bytes_per_second = rate * 2
+
+        def _chunks():
+            for i in range(0, len(pcm_data), bytes_per_second):
+                yield pcm_data[i:i + bytes_per_second]
+
+        return self._stream_pcm_chunks(
+            _chunks(), rate=rate, volume=volume,
+            abort_event=abort_event, tick_callback=tick_callback,
+            volume_getter=volume_getter,
+        )
+
+    def play_pcm_file(
+        self,
+        file_path: str,
+        rate: int = 16000,
+        volume: int = 60,
+        gain_db: float = 0.0,
+        abort_event=None,
+        tick_callback=None,
+        volume_getter=None,
+    ) -> bool:
+        """Decode an audio file via ffmpeg in 1s PCM chunks and stream to camera."""
+        bytes_per_second = rate * 2
+        cmd = ["ffmpeg", "-v", "error", "-i", str(file_path)]
+        if abs(gain_db) > 1.5:
+            cmd.extend(["-af", f"volume={gain_db}dB"])
+        cmd.extend(["-f", "s16le", "-ar", str(rate), "-ac", "1", "-"])
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        def _read_chunks():
+            while True:
+                if abort_event and abort_event.is_set():
+                    break
+                buf = b""
+                while len(buf) < bytes_per_second:
+                    part = proc.stdout.read(bytes_per_second - len(buf))
+                    if not part:
+                        break
+                    buf += part
+                if not buf:
+                    break
+                yield buf
+
+        try:
+            ok = self._stream_pcm_chunks(
+                _read_chunks(), rate=rate, volume=volume,
+                abort_event=abort_event, tick_callback=tick_callback,
+                volume_getter=volume_getter,
+            )
+            if ok and proc.poll() is None:
+                proc.wait(timeout=5)
+            return ok
+        finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            try:
+                if proc.stderr:
+                    proc.stderr.close()
+            except Exception:
+                pass
 
     def is_connected(self) -> bool:
         if self._client is None:

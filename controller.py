@@ -177,11 +177,6 @@ def main():
     app = FastAPI(title="KidDeck")
     templates = Jinja2Templates(directory=Path(__file__).parent)
 
-    ap = controller.get_plugin("audio_player")
-    if ap:
-        ap.scan_files()
-        ap.build_cache()
-
     for plugin in controller.plugins:
         if not plugin.config.get("disabled"):
             plugin.register_routes(app)

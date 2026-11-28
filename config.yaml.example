@@ -19,10 +19,15 @@ plugins:
     volume: 60
 
   audio_player:
-    folder: ./stories        # Path to story series directories
     playback_rate: 16000
     volume: 60
     output_mode: "camera"    # camera | device (play on the web-browsing device instead)
+    max_audio_minutes: 40    # Drop podcasts longer than this
+    playlist_horizon_hours: 3.5
+    podcast_keep_per_feed: 10
+    feed_interval: 60
+    max_items_per_feed: 5
+    max_age_days: 14
     schedule:
       stop_time: "23:00"
     auto_stop:
@@ -31,6 +36,7 @@ plugins:
     auto_start:
       enabled: false         # Auto-start playback at fixed time daily
       time: "08:00"
+    feeds: {}                # Podcast RSS feeds, e.g. "Sleep Tight Stories": {url: "https://...", enabled: true}
 
   stream:
     screen_minutes_per_hour: 12   # Target visual share of played content

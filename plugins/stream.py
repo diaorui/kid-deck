@@ -8,11 +8,8 @@ import subprocess
 import sys
 import threading
 import time
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time as dtime, timezone
-from email.utils import parsedate_to_datetime
-from hashlib import md5
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -27,6 +24,15 @@ if deno not in os.environ.get("PATH", ""):
 import yt_dlp
 
 from plugins import Plugin
+from podcast_feeds import (
+    PodcastStore,
+    clean_cast_title,
+    parse_time,
+    save_plugin_config,
+    select_candidates,
+    unlink_quiet,
+    validate_feed,
+)
 
 
 def _local_ip() -> str | None:
@@ -38,11 +44,6 @@ def _local_ip() -> str | None:
         return None
     finally:
         s.close()
-
-
-def parse_time(time_str: str) -> dtime:
-    parts = time_str.strip().split(":")
-    return dtime(int(parts[0]), int(parts[1]))
 
 
 def parse_youtube_id(value: str) -> str | None:
@@ -120,265 +121,6 @@ def _fetch_channel_videos(handle: str, ydl: yt_dlp.YoutubeDL) -> list[dict]:
     return videos
 
 
-def _parse_duration(raw: str) -> int:
-    raw = (raw or "").strip()
-    if not raw:
-        return 0
-    if "." in raw and ":" not in raw:
-        try:
-            return int(float(raw))
-        except ValueError:
-            pass
-    if raw.isdigit():
-        return int(raw)
-    parts = raw.split(":")
-    if parts and "." in parts[-1]:
-        try:
-            parts[-1] = str(int(float(parts[-1])))
-        except ValueError:
-            pass
-    try:
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + int(parts[1])
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-    except ValueError:
-        pass
-    return 0
-
-
-def _validate_feed(url: str) -> dict:
-    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-    if r.status_code != 200:
-        return {"ok": False, "error": f"HTTP {r.status_code} — server returned error"}
-    try:
-        root = ET.fromstring(r.content)
-    except ET.ParseError as e:
-        return {"ok": False, "error": f"Invalid XML: {e}"}
-    tag = root.tag.lower()
-    if tag == "rss":
-        ch = root.find("channel")
-        if ch is None:
-            return {"ok": False, "error": "RSS has no <channel> element"}
-    elif tag in ("feed",):
-        return {"ok": False, "error": "Atom feeds are not supported (only RSS 2.0)"}
-    else:
-        return {"ok": False, "error": f"Not an RSS feed (root is <{tag}>)"}
-    title = ch.findtext("title", "").strip()
-    if not title:
-        return {"ok": False, "error": "Feed has no title"}
-    items = ch.findall("item")
-    if not items:
-        return {"ok": False, "error": "Feed has no episodes"}
-    sample_url = ""
-    for item in items:
-        enclosure = item.find("enclosure")
-        if enclosure is None:
-            continue
-        eurl = (enclosure.get("url") or "").strip()
-        if eurl:
-            sample_url = eurl
-            break
-    if not sample_url:
-        return {"ok": False, "error": "No audio content found in any episode"}
-    return {"ok": True, "title": title}
-
-
-ITUNES_NS = {"itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd"}
-NAMESPACES = {
-    "itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd",
-    "media": "http://search.yahoo.com/mrss/",
-}
-_IMAGE_VALIDATION_CACHE = {}  # url -> bool
-TARGET_LOUDNESS = -16.0
-
-
-def _is_image_by_path(url: str) -> bool:
-    from urllib.parse import urlparse
-    try:
-        path = urlparse(url).path.lower()
-        return any(path.endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"])
-    except Exception:
-        return False
-
-
-def _validate_image_url(url: str) -> bool:
-    url = (url or "").strip()
-    if not url:
-        return False
-    if url in _IMAGE_VALIDATION_CACHE:
-        return _IMAGE_VALIDATION_CACHE[url]
-
-    is_valid = False
-    head_succeeded_but_rejected = False
-    try:
-        r = requests.head(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
-        if 200 <= r.status_code < 400:
-            ctype = (r.headers.get("content-type") or "").lower()
-            if ctype.startswith("image/"):
-                is_valid = True
-            elif ctype.startswith("text/"):
-                head_succeeded_but_rejected = True
-            elif _is_image_by_path(url):
-                is_valid = True
-
-        if not is_valid and not head_succeeded_but_rejected:
-            with requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5, stream=True) as r:
-                if r.status_code == 200:
-                    ctype = (r.headers.get("content-type") or "").lower()
-                    if ctype.startswith("image/"):
-                        is_valid = True
-                    elif not ctype.startswith("text/") and _is_image_by_path(url):
-                        is_valid = True
-    except Exception:
-        is_valid = False
-
-    _IMAGE_VALIDATION_CACHE[url] = is_valid
-    return is_valid
-
-
-def _extract_images(el) -> list[str]:
-    urls = []
-    for img in el.findall("itunes:image", NAMESPACES):
-        href = (img.get("href") or "").strip()
-        if href:
-            urls.append(href)
-
-    for img in el.findall("image"):
-        url = (img.findtext("url") or "").strip()
-        if url:
-            urls.append(url)
-
-    for img in el.findall("media:thumbnail", NAMESPACES):
-        url = (img.get("url") or "").strip()
-        if url:
-            urls.append(url)
-
-    for img in el.findall("media:content", NAMESPACES):
-        url = (img.get("url") or "").strip()
-        medium = (img.get("medium") or "").lower()
-        mtype = (img.get("type") or "").lower()
-        if url and (medium == "image" or mtype.startswith("image/")):
-            urls.append(url)
-
-    return urls
-
-
-def _clean_cast_title(title: str) -> str:
-    import unicodedata
-    return "".join(
-        c for c in title
-        if unicodedata.category(c) != "So" and ord(c) <= 0xFFFF
-    ).strip()
-
-
-def _measure_loudness(url: str) -> float:
-    """Analyze first 60s of audio with ffmpeg loudnorm, return gain_db to hit TARGET_LOUDNESS.
-    Returns 0.0 on failure (safe fallback: no adjustment)."""
-    try:
-        proc = subprocess.run(
-            [
-                "ffmpeg", "-i", url, "-t", "60",
-                "-af", "loudnorm=I=-16:print_format=json",
-                "-f", "null", "-",
-            ],
-            capture_output=True, timeout=120,
-        )
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        start = stderr.find("{")
-        if start == -1:
-            return 0.0
-        json_str = stderr[start:]
-        depth = 0
-        end = -1
-        for i, c in enumerate(json_str):
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        if end == -1:
-            return 0.0
-        data = json.loads(json_str[:end])
-        input_i = float(data.get("input_i", 0))
-        gain_db = TARGET_LOUDNESS - input_i
-        return max(-15.0, min(15.0, gain_db))
-    except Exception as e:
-        logging.getLogger("plugin.stream").warning("loudness measurement failed: %s", e)
-        return 0.0
-
-
-def _fetch_feed(feed_name: str, feed_url: str, keep: int) -> list[dict]:
-    r = requests.get(feed_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-    root = ET.fromstring(r.content)
-    ch = root.find("channel")
-    items = ch.findall("item")
-
-    # 1. Resolve channel-level cover image
-    channel_image = ""
-    channel_candidates = _extract_images(ch)
-    for url in channel_candidates:
-        if _validate_image_url(url):
-            channel_image = url
-            break
-
-    result = []
-    for item in items:
-        title = item.findtext("title", "Untitled")
-        enclosure = item.find("enclosure")
-        if enclosure is None:
-            continue
-        mp3_url = (enclosure.get("url") or "").strip()
-        if not mp3_url:
-            continue
-        pub_raw = item.findtext("pubDate", "")
-        pub_ts = int(time.time())
-        if pub_raw:
-            try:
-                dt = parsedate_to_datetime(pub_raw)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                pub_ts = int(dt.timestamp())
-            except Exception:
-                pass
-        guid = item.findtext("guid", "")
-        dur_raw = item.findtext("duration", "") or item.findtext(
-            "itunes:duration", "", ITUNES_NS
-        )
-        dur = _parse_duration(dur_raw) if dur_raw else 0
-        link = item.findtext("link", "")
-
-        # 2. Resolve episode-specific cover image
-        episode_image = ""
-        episode_candidates = _extract_images(item)
-        for url in episode_candidates:
-            if _validate_image_url(url):
-                episode_image = url
-                break
-
-        image_url = episode_image or channel_image
-
-        result.append(
-            {
-                "title": title,
-                "url": mp3_url,
-                "published": pub_ts,
-                "duration": dur,
-                "feed_name": feed_name,
-                "feed_url": feed_url,
-                "link": link,
-                "image_url": image_url,
-                "guid": guid,
-            }
-        )
-    result.sort(key=lambda e: e["published"], reverse=True)
-    if keep > 0:
-        result = result[:keep]
-    return result
-
-
 def _normalize_video(v: dict) -> dict:
     vid = v.get("video_id") or ""
     return {
@@ -392,30 +134,6 @@ def _normalize_video(v: dict) -> dict:
         "video_id": vid,
         "link": v.get("link") or f"https://youtube.com/watch?v={vid}",
     }
-
-
-def _normalize_audio(e: dict) -> dict:
-    url = e.get("url") or ""
-    guid = e.get("guid") or ""
-    cache_key = md5((guid or url).encode()).hexdigest()
-    return {
-        "id": f"a:{cache_key}",
-        "kind": "audio",
-        "title": e.get("title") or "",
-        "published": int(e.get("published") or 0),
-        "duration": int(e.get("duration") or 0),
-        "source": e.get("feed_name") or "",
-        "play_url": url,
-        "link": e.get("link") or "",
-        "gain_db": e.get("gain_db", 0.0),
-        "image_url": e.get("image_url") or "",
-        "guid": guid,
-        "_cache_key": cache_key,
-    }
-
-
-def _unlink(p: Path):
-    p.unlink(missing_ok=True)
 
 
 _YTDLP_TIMEOUT = 180
@@ -452,90 +170,6 @@ def _run_yt_dlp(url: str, outtmpl: str, timeout: int = _YTDLP_TIMEOUT) -> None:
     if proc.returncode != 0:
         msg = (err or b"").decode("utf-8", errors="replace")[-400:]
         raise RuntimeError(f"yt-dlp exited {proc.returncode}: {msg}")
-
-
-_ENV_BIN_SEC = 0.2  # RMS bin size; 8min audio -> ~2500 points
-_ENV_THRESHOLD = 0.99  # Pearson correlation at/above this = same content
-_ENV_LEN_TOL = 0.05  # envelope lengths must agree within 5%
-
-
-def _audio_fingerprint(path: Path, timeout: int = 120) -> str | None:
-    """Perceptual fingerprint: RMS envelope of audio decoded to 8k mono
-    s16le (pipe, nothing on disk), normalized to uint8, base64-encoded.
-    Same recording under different lossy encodes -> ~1.0 correlation.
-    Returns None on any failure — caller treats that as 'no fingerprint'."""
-    import array as _array
-    import base64 as _b64
-
-    try:
-        proc = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", str(path),
-             "-ar", "8000", "-ac", "1", "-f", "s16le", "-"],
-            capture_output=True, timeout=timeout,
-        )
-        if proc.returncode != 0 or not proc.stdout:
-            return None
-        pcm = _array.array("h", proc.stdout)
-        per = int(8000 * _ENV_BIN_SEC)
-        n = len(pcm) // per
-        if n < 10:
-            return None
-        rms = [0.0] * n
-        for i in range(n):
-            s = 0
-            base = i * per
-            for j in range(base, base + per):
-                v = pcm[j]
-                s += v * v
-            rms[i] = (s / per) ** 0.5
-        peak = max(rms)
-        if peak <= 0:
-            return None
-        return _b64.b64encode(
-            bytes(min(255, int(round(x / peak * 255))) for x in rms)
-        ).decode("ascii")
-    except Exception:
-        return None
-
-
-def _decode_fp(s: str) -> list[int] | None:
-    import base64 as _b64
-
-    try:
-        return list(_b64.b64decode(s.encode("ascii")))
-    except Exception:
-        return None
-
-
-def _pearson(a: list[int], b: list[int]) -> float:
-    """Pearson correlation over the shared prefix. -1.0 = not comparable."""
-    n = min(len(a), len(b)) if a and b else 0
-    if n < 10:
-        return -1.0
-    if abs(len(a) - len(b)) / max(len(a), len(b)) > _ENV_LEN_TOL:
-        return -1.0
-    a = a[:n]
-    b = b[:n]
-    ma = sum(a) / n
-    mb = sum(b) / n
-    sa = sb = sab = 0.0
-    for x, y in zip(a, b):
-        dx = x - ma
-        dy = y - mb
-        sa += dx * dx
-        sb += dy * dy
-        sab += dx * dy
-    denom = (sa * sb) ** 0.5
-    if denom == 0:
-        return -1.0
-    return sab / denom
-
-
-def _read_meta(path: Path) -> dict:
-    try:
-        return json.loads(path.with_suffix(".meta").read_text())
-    except Exception:
-        return {}
 
 
 def plan_playlist(
@@ -642,8 +276,6 @@ class StreamPlugin(Plugin):
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._yt_cache: dict[str, list[dict]] = {}
-        self._pc_cache: dict[str, list[dict]] = {}
-        self._gain_cache: dict[str, float] = {}
         self._yt_feed_thread: threading.Thread | None = None
         self._pc_feed_thread: threading.Thread | None = None
         self._sha_backfill_thread: threading.Thread | None = None
@@ -657,9 +289,14 @@ class StreamPlugin(Plugin):
         self._outro_cache_lock = threading.Lock()
         self._cache_dir = Path(__file__).resolve().parent.parent / "cache" / "media"
         self._cache_dir.mkdir(parents=True, exist_ok=True)
+        (self._cache_dir / "v").mkdir(parents=True, exist_ok=True)
         self._meta_dir = Path(__file__).resolve().parent.parent / "cache" / "meta"
         (self._meta_dir / "yt").mkdir(parents=True, exist_ok=True)
-        (self._meta_dir / "pc").mkdir(parents=True, exist_ok=True)
+        self._podcast_store = PodcastStore(
+            self._cache_dir / "a",
+            self._meta_dir / "pc",
+            self.log,
+        )
         self._download_executor = ThreadPoolExecutor(max_workers=2)
         self._downloading_keys: set[str] = set()
         self._download_fail_until: dict[str, float] = {}
@@ -727,24 +364,8 @@ class StreamPlugin(Plugin):
             return False
 
     def _select_candidates(self, items: list[dict], kind: str) -> list[dict]:
-        max_dur = (self.max_video_minutes * 60) if kind == "v" else (self.max_audio_minutes * 60)
-        max_age = self.max_age_days * 86400
-        now = time.time()
-        out = []
-        for it in items:
-            dur = int(it.get("duration") or 0)
-            pub = int(it.get("published") or 0)
-            if dur <= 0 or dur > max_dur:
-                continue
-            if max_age > 0 and pub > 0 and now - pub > max_age:
-                continue
-            out.append(it)
-        out.sort(key=lambda x: x.get("published", 0), reverse=True)
-        return out[:self.max_items_per_feed]
-
-    def _audio_cache_key(self, item: dict) -> str:
-        guid = item.get("guid") or ""
-        return md5((guid or item.get("url", "")).encode()).hexdigest()
+        max_minutes = self.max_video_minutes if kind == "v" else self.max_audio_minutes
+        return select_candidates(items, max_minutes, self.max_age_days, self.max_items_per_feed)
 
     # ── meta cache (persistent) ────────────────────────────────
 
@@ -752,7 +373,7 @@ class StreamPlugin(Plugin):
         if kind == "yt":
             safe = quote(key, safe="")
             return self._meta_dir / "yt" / f"{safe}.json"
-        return self._meta_dir / "pc" / f"{md5(key.encode()).hexdigest()}.json"
+        return self._podcast_store.meta_path(key)
 
     def _save_meta(self, kind: str, key: str, items: list[dict]):
         try:
@@ -768,7 +389,6 @@ class StreamPlugin(Plugin):
             self.log.warning("save meta failed %s/%s: %s", kind, key, e)
 
     def _load_meta_cache(self):
-        # yt
         yt_dir = self._meta_dir / "yt"
         if yt_dir.is_dir():
             for p in yt_dir.glob("*.json"):
@@ -783,30 +403,12 @@ class StreamPlugin(Plugin):
                     except Exception:
                         pass
                     self._yt_cache[handle] = items
-                    # restore gain from persisted episodes (pc only, but keep here for symmetry)
                 except Exception:
                     continue
-        # pc — need feed_url -> md5; we can only restore by scanning saved files
-        pc_dir = self._meta_dir / "pc"
-        if pc_dir.is_dir():
-            for p in pc_dir.glob("*.json"):
-                try:
-                    data = json.loads(p.read_text())
-                    items = data.get("items", [])
-                    if not isinstance(items, list) or not items:
-                        continue
-                    # recover feed_name from first item's feed_name if present
-                    feed_name = items[0].get("feed_name") or p.stem
-                    self._pc_cache[feed_name] = items
-                    for ep in items:
-                        ck = self._audio_cache_key(ep)
-                        if ep.get("gain_db") is not None:
-                            self._gain_cache[ck] = float(ep["gain_db"])
-                except Exception:
-                    continue
-        if self._yt_cache or self._pc_cache:
+        pc_count = self._podcast_store.load_meta_cache()
+        if self._yt_cache or pc_count:
             self.log.info("restored meta cache: %d YT channels, %d feeds",
-                          len(self._yt_cache), len(self._pc_cache))
+                          len(self._yt_cache), pc_count)
 
     def _fail_key(self, kind: str, key: str) -> str:
         return f"{kind}/{key}"
@@ -836,6 +438,8 @@ class StreamPlugin(Plugin):
 
     def _download_item(self, kind: str, key: str, url: str,
                        published: int, expected_size: int = 0) -> bool:
+        if kind == "a":
+            return self._podcast_store.download_audio(key, url, published, expected_size)
         target = self._cache_path(kind, key)
         part = target.with_suffix(".part")
         with self._cache_lock:
@@ -844,55 +448,30 @@ class StreamPlugin(Plugin):
             self._downloading_keys.add(key)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            _unlink(part)
+            unlink_quiet(part)
             actual_size = 0
-            audio_fp = ""
             for attempt in range(1, 4):
                 try:
                     check_size = expected_size
-                    if kind == "v":
-                        base = str(target.with_suffix(""))
-                        _run_yt_dlp(url, base + ".%(ext)s")
-                        if not target.exists():
-                            dl = Path(base)
-                            if not dl.exists():
-                                dl = Path(base + ".")
-                            if dl.exists():
-                                dl.rename(target)
-                            else:
-                                raise FileNotFoundError(f"yt-dlp output not found: {base}")
-                        actual_size = target.stat().st_size
-                    else:
-                        with requests.get(url, stream=True, timeout=30) as r:
-                            r.raise_for_status()
-                            cl = int(r.headers.get("content-length", 0))
-                            if cl > 0:
-                                check_size = cl
-                            with open(part, "wb") as f:
-                                for chunk in r.iter_content(8192):
-                                    if chunk:
-                                        f.write(chunk)
-                        actual_size = part.stat().st_size
-                        if actual_size > 0:
-                            with part.open("rb") as f:
-                                if f.read(1) == b"<":
-                                    raise ValueError("got HTML instead of audio")
+                    base = str(target.with_suffix(""))
+                    _run_yt_dlp(url, base + ".%(ext)s")
+                    if not target.exists():
+                        dl = Path(base)
+                        if not dl.exists():
+                            dl = Path(base + ".")
+                        if dl.exists():
+                            dl.rename(target)
+                        else:
+                            raise FileNotFoundError(f"yt-dlp output not found: {base}")
+                    actual_size = target.stat().st_size
                     if check_size > 0:
                         size_ok = abs(actual_size - check_size) <= 1024
-                    elif kind == "v":
-                        size_ok = actual_size >= 500 * 1024
                     else:
-                        size_ok = actual_size >= 100 * 1024
+                        size_ok = actual_size >= 500 * 1024
                     if not size_ok:
                         raise ValueError(f"size mismatch: got {actual_size}, expected {check_size}")
-                    if kind == "a":
-                        audio_fp = _audio_fingerprint(part) or ""
-                        if not audio_fp:
-                            raise ValueError("downloaded file is not decodable audio")
                     break
                 except Exception:
-                    if kind != "v":
-                        _unlink(part)
                     if attempt < 3:
                         self.log.info("cache retry %d/3 %s/%s in %ds", attempt, kind, key, attempt * 5)
                         time.sleep(attempt * 5)
@@ -900,13 +479,10 @@ class StreamPlugin(Plugin):
                 self._mark_download_fail(kind, key)
                 self.log.warning("cache failed after 3 retries: %s/%s (retry in 30min)", kind, key)
                 return False
-            if kind != "v":
-                part.rename(target)
-            content_fp = audio_fp if kind == "a" else ""
             target.with_suffix(".meta").write_text(json.dumps({
                 "size": actual_size,
                 "published": published,
-                "content_fp": content_fp,
+                "content_fp": "",
             }))
             self._mark_download_ok(kind, key)
             self.log.info("cached %s/%s (%.1f MB)", kind, key, actual_size / 1024 / 1024)
@@ -919,23 +495,24 @@ class StreamPlugin(Plugin):
         if self.max_age_days <= 0:
             return
         cutoff = time.time() - self.max_age_days * 86400
-        for meta in self._cache_dir.rglob("*.meta"):
+        v_dir = self._cache_dir / "v"
+        for meta in v_dir.glob("*.meta"):
             try:
                 pub = json.loads(meta.read_text()).get("published", 0)
                 if pub > 0 and pub < cutoff:
-                    _unlink(meta.with_suffix(".mp4"))
-                    _unlink(meta.with_suffix(".mp3"))
-                    _unlink(meta)
+                    unlink_quiet(meta.with_suffix(".mp4"))
+                    unlink_quiet(meta)
             except Exception:
                 pass
-        for part in self._cache_dir.rglob("*.part"):
+        for part in v_dir.glob("*.part"):
             try:
                 with self._cache_lock:
                     busy = part.stem in self._downloading_keys
                 if not busy and time.time() - part.stat().st_mtime > 3600:
-                    _unlink(part)
+                    unlink_quiet(part)
             except Exception:
                 pass
+        self._podcast_store.cleanup_cache(self.max_age_days)
 
     def _past_stop_time(self) -> bool:
         if not self.auto_stop_enabled:
@@ -950,15 +527,9 @@ class StreamPlugin(Plugin):
         return now >= self.stop_time
 
     def _save_config(self):
-        path = Path(__file__).resolve().parent.parent / "config.yaml"
-        try:
-            import yaml
-
-            with open(path) as f:
-                cfg = yaml.safe_load(f) or {}
-            if "plugins" not in cfg:
-                cfg["plugins"] = {}
-            cfg["plugins"]["stream"] = {
+        save_plugin_config(
+            "stream",
+            {
                 "screen_minutes_per_hour": self.screen_minutes_per_hour,
                 "max_video_minutes": self.max_video_minutes,
                 "max_audio_minutes": self.max_audio_minutes,
@@ -986,11 +557,9 @@ class StreamPlugin(Plugin):
                     name: {"url": info["url"], "enabled": info.get("enabled", True)}
                     for name, info in self.feeds.items()
                 },
-            }
-            with open(path, "w") as f:
-                yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
-        except Exception as e:
-            self.log.error("failed to save config: %s", e)
+            },
+            logger=self.log,
+        )
 
     def _build_preview_playlist(self) -> list[dict]:
         """Live preview from latest cache (as if starting a fresh session). Does not mutate play state."""
@@ -1000,7 +569,6 @@ class StreamPlugin(Plugin):
     def _build_pools(self) -> tuple[list[dict], list[dict]]:
         """Newest-first pools, only items with valid local cache. No play-history dedup."""
         max_v = self.max_video_minutes * 60
-        max_a = self.max_audio_minutes * 60
         horizon_sec = self.playlist_horizon_hours * 3600.0
 
         videos: list[dict] = []
@@ -1023,26 +591,6 @@ class StreamPlugin(Plugin):
             seen.add(it["id"])
             uniq_v.append(it)
 
-        audios: list[dict] = []
-        for name, info in self.feeds.items():
-            if not info.get("enabled", True):
-                continue
-            for raw in self._pc_cache.get(name, []):
-                item = _normalize_audio(raw)
-                if not item["play_url"]:
-                    continue
-                if item["duration"] <= 0 or item["duration"] > max_a:
-                    continue
-                audios.append(item)
-        audios.sort(key=lambda x: x["published"], reverse=True)
-        seen_a: set[str] = set()
-        uniq_a: list[dict] = []
-        for it in audios:
-            if it["id"] in seen_a:
-                continue
-            seen_a.add(it["id"])
-            uniq_a.append(it)
-
         video_pool: list[dict] = []
         acc = 0.0
         for it in uniq_v:
@@ -1059,35 +607,15 @@ class StreamPlugin(Plugin):
             if acc >= horizon_sec:
                 break
 
-        audio_pool: list[dict] = []
-        kept_envs: list[list[int]] = []
-        acc = 0.0
-        for it in uniq_a:
-            ck = it.get("_cache_key", "")
-            if not ck:
-                continue
-            path = self._cache_path("a", ck)
-            if not self._cache_valid(path):
-                continue
-            fp = _read_meta(path).get("content_fp") or ""
-            env = _decode_fp(fp) if fp else None
-            if env is not None:
-                if any(_pearson(env, kept) >= _ENV_THRESHOLD for kept in kept_envs):
-                    self.log.info("dedup audio (same content): %s [%s]",
-                                  it.get("title"), it.get("source"))
-                    continue
-                kept_envs.append(env)
-            url = self._cache_http_url("a", ck)
-            if not url:
-                continue
-            it["play_url"] = url
-            audio_pool.append(it)
-            acc += it["duration"]
-            if acc >= horizon_sec:
-                break
-
         if self.content_mode == "video":
             return video_pool, []
+
+        audio_pool = self._podcast_store.build_audio_pool(
+            self.feeds,
+            self.max_audio_minutes,
+            self.playlist_horizon_hours,
+            url_builder=lambda ck: self._cache_http_url("a", ck),
+        )
         if self.content_mode == "audio":
             return [], audio_pool
         return video_pool, audio_pool
@@ -1167,29 +695,14 @@ class StreamPlugin(Plugin):
                 if not info.get("enabled", True):
                     continue
                 try:
-                    episodes = _fetch_feed(
-                        feed_name, info["url"], self.podcast_keep_per_feed
+                    self._podcast_store.refresh_feed(
+                        feed_name,
+                        info["url"],
+                        self.podcast_keep_per_feed,
+                        self.max_audio_minutes,
+                        self.max_age_days,
+                        self.max_items_per_feed,
                     )
-                    for ep in self._select_candidates(episodes, "a"):
-                        ck = self._audio_cache_key(ep)
-                        path = self._cache_path("a", ck)
-                        if self._cache_valid(path):
-                            continue
-                        pub = int(ep.get("published") or time.time())
-                        self._enqueue_download(
-                            "a", ck, ep.get("url", ""), pub, 0)
-                    for ep in episodes:
-                        ck = self._audio_cache_key(ep)
-                        path = self._cache_path("a", ck)
-                        if ep.get("duration", 0) >= 60 and path.exists():
-                            if ck not in self._gain_cache:
-                                self._gain_cache[ck] = _measure_loudness(str(path))
-                            ep["gain_db"] = self._gain_cache[ck]
-                        else:
-                            ep["gain_db"] = 0.0
-                    with self._lock:
-                        self._pc_cache[feed_name] = episodes
-                    self._save_meta("pc", info["url"], episodes)
                 except Exception as e:
                     self.log.warning("podcast feed: failed %s: %s", feed_name, e)
                 delay = 0.5 if first_pass else self.feed_interval
@@ -1286,7 +799,7 @@ class StreamPlugin(Plugin):
                                    item.get("title"), gain_db)
                     mc = cast.media_controller
                     
-                    audio_title = _clean_cast_title(item.get("title") or "")
+                    audio_title = clean_cast_title(item.get("title") or "")
                     audio_source = item.get("source") or ""
                     metadata = {
                         "metadataType": 3,
@@ -1682,42 +1195,14 @@ class StreamPlugin(Plugin):
         self.device_name = ""
 
     def _backfill_sha_loop(self):
-        """One pass over cached audio: fill missing content_fp in .meta sidecars.
-        Runs once per process start; files already stamped are skipped in ms."""
-        try:
-            files = sorted((self._cache_dir / "a").glob("*.mp3"))
-        except Exception:
-            return
-        done = 0
-        for path in files:
-            if self._feed_stop_event.is_set():
-                return
-            try:
-                meta_path = path.with_suffix(".meta")
-                if not meta_path.exists():
-                    continue
-                meta = json.loads(meta_path.read_text())
-                if meta.get("content_fp"):
-                    if meta.pop("content_sha", None) is not None:
-                        meta_path.write_text(json.dumps(meta))
-                    continue
-                fp = _audio_fingerprint(path)
-                if not fp:
-                    continue
-                meta["content_fp"] = fp
-                meta.pop("content_sha", None)
-                meta_path.write_text(json.dumps(meta))
-                done += 1
-            except Exception:
-                continue
-        if done:
-            self.log.info("backfilled content_fp for %d cached audio files", done)
+        """One pass over cached audio: fill missing content_fp in .meta sidecars."""
+        self._podcast_store.backfill_fingerprints(self._feed_stop_event)
 
     def start(self):
         super().start()
         self._feed_stop_event.clear()
         for p in self._cache_dir.rglob("*.part"):
-            _unlink(p)
+            unlink_quiet(p)
         self._yt_feed_thread = threading.Thread(target=self._yt_feed_loop, daemon=True)
         self._pc_feed_thread = threading.Thread(target=self._pc_feed_loop, daemon=True)
         self._yt_feed_thread.start()
@@ -2112,7 +1597,7 @@ class StreamPlugin(Plugin):
                     if info.get("url") == url:
                         return {"ok": False, "error": f'Feed already exists: "{name}"'}
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(None, _validate_feed, url)
+            result = await loop.run_in_executor(None, validate_feed, url)
             if not result.get("ok"):
                 return {"ok": False, "error": result.get("error", "Invalid feed")}
             feed_title = result["title"]
@@ -2123,7 +1608,7 @@ class StreamPlugin(Plugin):
                         "error": f'Feed "{feed_title}" already exists',
                     }
                 self.feeds[feed_title] = {"url": url, "enabled": True}
-                self._pc_cache[feed_title] = []
+            self._podcast_store.init_feed(feed_title)
             self._save_config()
             return {"ok": True, "feed_name": feed_title}
 
