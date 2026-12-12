@@ -97,7 +97,12 @@ def _resolve_channel_id(handle: str) -> str | None:
 def _fetch_channel_videos(handle: str, ydl: yt_dlp.YoutubeDL) -> list[dict]:
     url = f"https://www.youtube.com/{handle}/videos"
     info = ydl.extract_info(url, download=False)
-    entries = info.get("entries", [])
+    if not info:
+        raise RuntimeError(f"channel fetch failed: {handle}")
+    entries = list(info.get("entries") or [])
+    if entries and not any(entries):
+        # every entry failed: keep previous metadata instead of overwriting with []
+        raise RuntimeError(f"all {len(entries)} entries failed: {handle}")
     videos = []
     for entry in entries:
         if not entry or entry.get("media_type") != "video":
@@ -138,7 +143,6 @@ def _normalize_video(v: dict) -> dict:
 
 _YTDLP_TIMEOUT = 180
 _DOWNLOAD_COOLDOWN = 1800
-_YT_EXTRACTOR_ARGS = {"youtube": {"player_client": ["android"]}}
 
 
 def _run_yt_dlp(url: str, outtmpl: str, timeout: int = _YTDLP_TIMEOUT) -> None:
@@ -147,7 +151,7 @@ def _run_yt_dlp(url: str, outtmpl: str, timeout: int = _YTDLP_TIMEOUT) -> None:
         "-f", "22/18",
         "-o", outtmpl,
         "--socket-timeout", "30",
-        "--extractor-args", "youtube:player_client=android",
+        "--remote-components", "ejs:github",
         "--quiet",
         "--no-warnings",
         url,
@@ -312,7 +316,8 @@ class StreamPlugin(Plugin):
                 "playlistend": self.yt_fetch_per_channel,
                 "socket_timeout": 30,
                 "remote_components": ["ejs:github"],
-                "extractor_args": _YT_EXTRACTOR_ARGS,
+                # one unavailable video must not fail the whole channel
+                "ignoreerrors": True,
             }
         )
         self._ydl_play = yt_dlp.YoutubeDL(
@@ -321,7 +326,6 @@ class StreamPlugin(Plugin):
                 "quiet": True,
                 "socket_timeout": 30,
                 "remote_components": ["ejs:github"],
-                "extractor_args": _YT_EXTRACTOR_ARGS,
             }
         )
 
