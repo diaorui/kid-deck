@@ -709,8 +709,6 @@ class PodcastStore:
                 item = normalize_audio(raw)
                 if not item["play_url"]:
                     continue
-                if item["duration"] <= 0 or item["duration"] > max_a:
-                    continue
                 audios.append(item)
         audios.sort(key=lambda x: x["published"], reverse=True)
 
@@ -724,6 +722,7 @@ class PodcastStore:
 
         pool: list[dict] = []
         kept_envs: list[list[int]] = []
+        kept_rss: dict[tuple[str, int, int], str] = {}
         acc = 0.0
         for it in uniq_a:
             ck = it.get("_cache_key", "")
@@ -732,14 +731,29 @@ class PodcastStore:
             path = self.cache_path(ck)
             if not audio_cache_valid(path):
                 continue
+            # Cross-posts can have different inserted ads. Compare the original
+            # RSS duration before replacing it with the cached audio duration.
+            title = " ".join(it["title"].casefold().split())
+            rss_key = (title, it["published"], it["duration"])
+            source = it["source"]
+            has_rss_key = bool(title and source and it["published"] > 0 and it["duration"] > 0)
+            if has_rss_key and rss_key in kept_rss and kept_rss[rss_key] != source:
+                self.log.info("dedup audio (cross-feed RSS match): %s [%s]", it["title"], source)
+                continue
             fp = read_meta(path).get("content_fp") or ""
             env = decode_fp(fp) if fp else None
+            # Each fingerprint bin represents a full interval of decoded audio.
+            # RSS duration can include ad slots absent from the cached file.
+            if env and len(env) >= 10:
+                # Estimate the discarded partial bin by its midpoint.
+                it["duration"] = int((len(env) + 0.5) * _ENV_BIN_SEC + 0.5)
+            if it["duration"] <= 0 or it["duration"] > max_a:
+                continue
             if env is not None:
                 if any(pearson(env, kept) >= _ENV_THRESHOLD for kept in kept_envs):
                     self.log.info("dedup audio (same content): %s [%s]",
                                   it.get("title"), it.get("source"))
                     continue
-                kept_envs.append(env)
             if url_builder is not None:
                 url = url_builder(ck)
                 if not url:
@@ -747,6 +761,10 @@ class PodcastStore:
                 it["play_url"] = url
             it["cache_path"] = str(path)
             pool.append(it)
+            if has_rss_key:
+                kept_rss[rss_key] = source
+            if env is not None:
+                kept_envs.append(env)
             acc += it["duration"]
             if acc >= horizon_sec:
                 break
